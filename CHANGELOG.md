@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - `connect(path, check_same_thread=False)` for owners that serialize one connection across threads themselves.
 - `ops_since(..., local_origins=(prefix, ...))`: ingest-based local projections/imports whose `origin_actor` starts with a listed prefix count as locally minted for the `origin_only` echo filter. Prefix match is parameterized (`substr(origin_actor, 1, ?) = ?`), so quotes and `%`/`_` are literal.
+- Schema v8: persistent attr-scrub tombstones (`scrubbed_attr`). `scrub_datoms` always emits its scrub tx (a zero-match scrub now propagates), the tombstone merges cutoffs by max on conflict, and ingest drops late pre-cutoff datoms matching a whole-attr or value-scoped tombstone as dupes — scrub-then-write can no longer resurrect redacted values. Attr scrubs also null refusal payloads holding the scrubbed plaintext (fingerprint-matched for value-scoped replays). `scrub_datoms` accepts an optional `ord_key` pin mirroring `scrub_entity`.
+
+### Fixed
+- Scrub purges are ord-bounded (`AND ord <= cutoff`): the physical delete now covers exactly the set the tombstone gates at ingest, so a post-cutoff concurrent write already applied is no longer destroyed by a replayed scrub — write-then-scrub and scrub-then-write converge to the same state on every peer. A malformed `attr-hash` scrub note with an empty fingerprint is refused instead of widening into a whole-attr tombstone.
 
 ### Changed
 - Lower `requires-python` floor to `>=3.10`; no 3.11-only syntax in `src/` (the floor had blocked editable installs in the 3.10 MCP environment).

@@ -75,7 +75,10 @@ class TestScrubSecretNeverPersists(unittest.TestCase):
             [Change(e=None, a="leakme", v=_SECRET)], wrapper="store").entity
         sb.transact([Change(e=e, a="leakme", v="harmless")], wrapper="store")
         note = f"attr-hash:leakme:{hashlib.sha256(_SECRET.encode()).hexdigest()[:12]}"
-        r = ingest(cb, "nodeA", 1, _hlc(int(time.time() * 1000), "nodeA"),
+        # the purge is ord-bounded: the scrub cutoff must postdate the
+        # writes it covers — wall+1s is strictly above every ord minted
+        # here and within the ingest clock-skew drift window
+        r = ingest(cb, "nodeA", 1, _hlc(int(time.time() * 1000) + 1_000, "nodeA"),
                    [], op="scrub", note=note)
         self.assertEqual(r.applied, 1)
         remaining = {r[0] for r in cb.execute(
@@ -94,7 +97,9 @@ class TestRemoteAttrScrubGate(unittest.TestCase):
             [Change(e=None, a="local:foo", v="pin"),
              Change(e=None, a="title", v="t")],
             wrapper="store").entity
-        self._wall = _hlc(int(time.time() * 1000), "nodeB")
+        # wall+1s: strictly above the transact ord even in the same ms —
+        # the ord-bounded purge only covers rows at ord <= the cutoff
+        self._wall = _hlc(int(time.time() * 1000) + 1_000, "nodeB")
 
     def _datoms(self, a):
         return self.conn.execute(
