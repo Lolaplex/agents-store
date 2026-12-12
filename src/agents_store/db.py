@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from importlib import resources
 from pathlib import Path
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _HISTORY_TABLES = (
     "tx", "lineage", "certificate", "grant_", "refusal", "provenance",
@@ -258,6 +258,25 @@ def _migrate_v7(conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA user_version = 7")
 
 
+def _migrate_v8(conn: sqlite3.Connection) -> None:
+    """Attr-scrub tombstones: scrubbed_attr (a, vhash, hlc).
+
+    Purely additive — schema.sql creates the same table IF NOT EXISTS,
+    the migration just pins the version. No backfill of pre-v8
+    op='scrub' attr events: their tx rows carry the would-be cutoff in
+    hlc, but pre-v8 peers never enforced the gate, so resurrected datoms
+    may already have re-propagated under post-cutoff ords — a backfill
+    cannot reconstruct which rows are legitimate post-scrub re-writes.
+    The gate applies to scrubs emitted after the upgrade; operators who
+    need a pre-v8 scrub enforced must re-issue it.
+    """
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= 8:
+        return
+    with _migration_tx(conn):
+        conn.execute(_schema_ddl("CREATE TABLE IF NOT EXISTS scrubbed_attr"))
+        conn.execute("PRAGMA user_version = 8")
+
+
 def connect(
     path: str | Path = ":memory:",
     *,
@@ -283,7 +302,7 @@ def connect(
         with _migration_tx(conn):
             _migrate_v6_pre(conn)
         for migrate in (_migrate_v2, _migrate_v3, _migrate_v4,
-                        _migrate_v5, _migrate_v6, _migrate_v7):
+                        _migrate_v5, _migrate_v6, _migrate_v7, _migrate_v8):
             migrate(conn)
     conn.executescript(_sql("schema.sql"))
     conn.executescript(_sql("seed.sql"))

@@ -110,7 +110,7 @@ class TestRealOldDbs(unittest.TestCase):
         conn = connect(str(path))  # must not raise IntegrityError
         self.assertEqual(Store(conn).view("e1"), {"title": "v2"})
         self.assertEqual(
-            conn.execute("PRAGMA user_version").fetchone()[0], 7)
+            conn.execute("PRAGMA user_version").fetchone()[0], 8)
         # ord backfilled per tx; view resolves by max ord
         ords = [r[0] for r in conn.execute(
             "SELECT ord FROM datom WHERE e='e1' ORDER BY tx")]
@@ -128,7 +128,7 @@ class TestRealOldDbs(unittest.TestCase):
         conn = connect(str(path))  # must not raise OperationalError
         self.assertEqual(Store(conn).view("e1"), {"title": "legacy"})
         self.assertEqual(
-            conn.execute("PRAGMA user_version").fetchone()[0], 7)
+            conn.execute("PRAGMA user_version").fetchone()[0], 8)
         tx_cols = {r[1] for r in conn.execute("PRAGMA table_info(tx)")}
         self.assertTrue({"hlc", "origin_actor", "origin_seq"} <= tx_cols)
         self.assertIn("'scrub'", conn.execute(

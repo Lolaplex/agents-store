@@ -20,9 +20,13 @@ Rules (frontier review 22.11, hardened W03):
   * >1 distinct asserted value for a card-one (e,a) at the same ord ->
     max(v) wins + refusal 'card_one_same_ord'.
 - Scrub tombstones: datoms for a scrubbed entity with ord <= the scrub
-  hlc are dropped; op='scrub' replays the delete + tombstone under an
+  hlc are dropped; attr-level scrubs write scrubbed_attr rows that gate
+  the same way (whole-attr on vhash '', value-scoped on the wire value's
+  sha256[:12]). op='scrub' replays the delete + tombstone under an
   ORIGINED tx — a replayed scrub produces nothing for ops_since to ship
-  back, so hubs and spokes cannot echo it to each other forever.
+  back, so hubs and spokes cannot echo it to each other forever. The
+  replayed purge is bounded to ord <= the cutoff: exactly the set the
+  tombstone gates, so post-cutoff writes survive on every peer.
 - Validation: op must be a real tx op, non-empty hlc must be strict
   hlc shape, and each wire value must parse under its attr's value_type —
   garbage is a loud refusal row, never corrupt rows.
@@ -196,14 +200,19 @@ def _ingest_scrub(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
     if not target:
         _refuse(conn, None, None, "bad_scrub", note)
         return IngestResult(tx=0, applied=0, dupes=0, refused=1)
-    from .scrub import _attr_hash_purge, _attr_purge, _audit, _purge
+    from .scrub import _attr_hash_purge, _attr_purge, _audit, _purge, _v_hash
     cutoff = hlc or f"{seq:012d}.{actor}"
     attr_target = _scrub_attr_target(target)
     if attr_target is not None:
-        # attr-level scrub event: replay the physical delete only — no
-        # entity tombstone (the entity itself survives)
+        # attr-level scrub event: replay the physical delete plus the
+        # persistent attr tombstone — no entity tombstone (the entity
+        # itself survives). The purge is bounded to ord <= cutoff, the
+        # exact set the tombstone gates from now on.
         attr, (kind, arg) = attr_target
-        if not attr:
+        if not attr or (kind == "hash" and not arg):
+            # an empty fingerprint is never a real sha256[:12] — and if it
+            # were accepted it would write a vhash='' WHOLE-attr tombstone
+            # while purging nothing, breaking purge-set == gate-set
             _refuse(conn, None, None, "bad_scrub", note)
             return IngestResult(tx=0, applied=0, dupes=0, refused=1)
         known = {r[0] for r in conn.execute("SELECT name FROM attr")}
@@ -211,12 +220,25 @@ def _ingest_scrub(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
             _refuse(conn, None, attr, "scrub_forbidden_attr", note)
             return IngestResult(tx=0, applied=0, dupes=0, refused=1)
         if kind == "hash":
-            d = _attr_hash_purge(conn, attr, arg)
+            d = _attr_hash_purge(conn, attr, arg, cutoff)
+            vhash = arg
         else:
-            d = _attr_purge(conn, arg)
+            _a, eq, _v = arg.partition("=")
+            if eq:
+                # legacy plaintext spec form: purge by fingerprint so the
+                # delete covers exactly what the value tombstone gates
+                vhash = _v_hash(_v)
+                d = _attr_hash_purge(conn, attr, vhash, cutoff)
+            else:
+                vhash = ""
+                d = _attr_purge(conn, attr, cutoff)
+        conn.execute(
+            "INSERT INTO scrubbed_attr (a, vhash, hlc) VALUES (?, ?, ?)"
+            " ON CONFLICT(a, vhash) DO UPDATE SET hlc = MAX(hlc, excluded.hlc)",
+            (attr, vhash, cutoff))
         _audit(conn, target, "remote scrub")
     else:
-        d, _l = _purge(conn, target)
+        d, _l = _purge(conn, target, cutoff)
         conn.execute(
             "INSERT INTO scrubbed (e, hlc) VALUES (?, ?)"
             " ON CONFLICT(e) DO UPDATE SET hlc = MAX(hlc, excluded.hlc)",
@@ -233,10 +255,25 @@ def _ingest_scrub(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
 def _ingest_datoms(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
                    items: list[RemoteDatom], *, op: str,
                    note: str | None) -> IngestResult:
+    from .scrub import _v_hash
     specs = {r[0]: (r[1], r[2]) for r in conn.execute(
         "SELECT name, value_type, cardinality FROM attr")}
     known = set(specs)
     scrubbed = {r[0]: r[1] for r in conn.execute("SELECT e, hlc FROM scrubbed")}
+    # attr tombstones gate exactly like entity tombstones: a matching
+    # datom at ord <= the scrub cutoff belongs to redacted history, so it
+    # is dropped and counted as a dupe. vhash '' is the whole-attr row;
+    # value-scoped rows match on the wire value's sha256[:12] — the same
+    # deterministic fingerprint the purge replayed.
+    attr_cut: dict[str, str] = {}
+    val_cut: dict[tuple[str, str], str] = {}
+    for a, vhash, h in conn.execute(
+            "SELECT a, vhash, hlc FROM scrubbed_attr"):
+        if vhash:
+            val_cut[(a, vhash)] = h
+        else:
+            attr_cut[a] = h
+    val_attrs = {a for a, _vh in val_cut}
 
     # refuse non-syncable + unparseable datoms up front so they cannot
     # poison the same-ord card-one canonicalize below
@@ -275,13 +312,24 @@ def _ingest_datoms(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
     ord_key = hlc or f"{seq:012d}.{actor}"
     applied = dupes = 0
     for e, a, v, added in checked:
-        if (e, a, v) in losers:
-            _refuse(conn, e, a, "card_one_same_ord", v)
-            refused += 1
-            continue
+        # tombstones gate BEFORE the card-one refusal: a redacted value
+        # must not even leave its plaintext in a refusal payload
         scrub_hlc = scrubbed.get(e)
         if scrub_hlc is not None and ord_key <= scrub_hlc:
             dupes += 1  # tombstoned: entity was hard-deleted after this ord
+            continue
+        acut = attr_cut.get(a)
+        if acut is not None and ord_key <= acut:
+            dupes += 1  # whole-attr scrub covers this ord
+            continue
+        if a in val_attrs:
+            vcut = val_cut.get((a, _v_hash(v)))
+            if vcut is not None and ord_key <= vcut:
+                dupes += 1  # value-scoped scrub covers this exact value
+                continue
+        if (e, a, v) in losers:
+            _refuse(conn, e, a, "card_one_same_ord", v)
+            refused += 1
             continue
         conn.execute(
             "INSERT OR IGNORE INTO entity (id, created_tx) VALUES (?, ?)",

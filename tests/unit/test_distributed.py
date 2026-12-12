@@ -249,25 +249,33 @@ class TestFrontierRules(unittest.TestCase):
         self.assertEqual(Store(self.cb).view("e1"), {})
 
     def test_scrub_tombstone_blocks_resurrection(self):
-        e = self.sa.transact([Change(e=None, a="title", v="s")], wrapper="test").entity
-        res = scrub_entity(self.ca, e, ord_key="0000000000100.00000.nodeA")
+        # pre-cutoff history (pinned ord 50) is purged by a scrub at 100;
+        # ord keys are pinned because the purge is ord-bounded: it deletes
+        # exactly the rows the tombstone gates
+        ingest(self.ca, "nodeB", 1, "0000000000050.00000.nodeB",
+               [("eZ", "title", "s", True)])
+        res = scrub_entity(self.ca, "eZ", ord_key="0000000000100.00000.nodeA")
         self.assertGreater(res.tx, 0)
+        self.assertEqual(res.datoms_removed, 1)
         self.assertEqual(
-            self.ca.execute("SELECT hlc FROM scrubbed WHERE e = ?", (e,)).fetchone()[0],
+            self.ca.execute("SELECT hlc FROM scrubbed WHERE e = ?", ("eZ",)).fetchone()[0],
             "0000000000100.00000.nodeA")
-        # stale datom for e (ord below tombstone) must be dropped
+        # stale datom for eZ (ord below tombstone) must be dropped
         r = ingest(self.ca, "nodeB", 7, "0000000000050.00000.nodeB",
-                   [(e, "title", "zombie", True)])
+                   [("eZ", "title", "zombie", True)])
         self.assertEqual(r.applied, 0)
-        self.assertFalse(self.sa.exists(e))
+        self.assertFalse(self.sa.exists("eZ"))
 
     def test_remote_scrub_op_replays_locally(self):
-        e = self.sb.transact([Change(e=None, a="title", v="gone")], wrapper="test").entity
+        # datom pinned at ord 50, scrub cutoff 100: the replayed purge
+        # covers it; post-cutoff rows would survive by design
+        ingest(self.cb, "nodeB", 1, "0000000000050.00000.nodeB",
+               [("e1", "title", "gone", True)])
         r = ingest(self.cb, "nodeA", 5, "0000000000100.00000.nodeA",
-                   [], op="scrub", note=e)
-        self.assertFalse(Store(self.cb).exists(e))
+                   [], op="scrub", note="e1")
+        self.assertFalse(Store(self.cb).exists("e1"))
         self.assertTrue(self.cb.execute(
-            "SELECT 1 FROM scrubbed WHERE e = ?", (e,)).fetchone())
+            "SELECT 1 FROM scrubbed WHERE e = ?", ("e1",)).fetchone())
 
     def test_never_sync_prefixes_blocked_both_directions(self):
         conn = self.cb

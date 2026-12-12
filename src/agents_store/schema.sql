@@ -85,6 +85,19 @@ CREATE TABLE IF NOT EXISTS scrubbed (
   hlc TEXT NOT NULL
 );
 
+-- Attr-level hard-delete tombstones: attr `a` scrubbed at ord `hlc`,
+-- whole-attr when vhash = '' or value-scoped when vhash carries the
+-- scrubbed value's sha256[:12] fingerprint (plaintext never persisted).
+-- Ingest drops matching datoms with ord <= hlc, mirroring `scrubbed`, so
+-- a zero-match scrub still propagates and an offline peer cannot
+-- resurrect the attr/value by redelivering pre-cutoff history.
+CREATE TABLE IF NOT EXISTS scrubbed_attr (
+  a     TEXT NOT NULL,
+  vhash TEXT NOT NULL DEFAULT '',
+  hlc   TEXT NOT NULL,
+  PRIMARY KEY (a, vhash)
+);
+
 CREATE TABLE IF NOT EXISTS kind (
   name        TEXT PRIMARY KEY,
   required    TEXT NOT NULL,              -- JSON array of attr names
