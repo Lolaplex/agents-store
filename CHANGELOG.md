@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- `ingest(..., allow_scrub=False)` capability gate (agents-board #325): `op='scrub'` physically deletes datom rows on every peer it lands on, and ingest deliberately does not re-check grants — so callers that ingest REMOTE ops can now refuse scrubs whose origin authority they cannot vouch for. A refused scrub writes a loud `scrub_capability` refusal audit row, purges nothing, writes no tombstone, and leaves the dedupe index untouched so a later authorized redelivery of the same origin still applies. The default (`True`) keeps direct operator tooling and projector ingest unchanged; the gate is opt-in for remote ingest paths (klanker's ws hub passes it for non-owner-fleet senders).
+
 ### Added
 - `connect(path, check_same_thread=False)` for owners that serialize one connection across threads themselves.
 - `ops_since(..., local_origins=(prefix, ...))`: ingest-based local projections/imports whose `origin_actor` starts with a listed prefix count as locally minted for the `origin_only` echo filter. Prefix match is parameterized (`substr(origin_actor, 1, ?) = ?`), so quotes and `%`/`_` are literal.
