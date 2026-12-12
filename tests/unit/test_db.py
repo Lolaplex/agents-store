@@ -1,8 +1,13 @@
 """Schema/bootstrap contract tests. The store itself is T01; this file owns only bootstrap."""
 import sqlite3
+import tempfile
+import threading
+import time
 import unittest
+from pathlib import Path
 
 from agents_store import connect
+from agents_store.db import SCHEMA_VERSION
 
 
 class TestBootstrap(unittest.TestCase):
@@ -35,6 +40,81 @@ class TestBootstrap(unittest.TestCase):
     def test_core_kinds_seeded(self):
         kinds = {r[0] for r in self.conn.execute("SELECT name FROM kind")}
         self.assertTrue({"event", "task", "note"} <= kinds)
+
+    def test_wal_conversion_waits_for_rollback_writer(self):
+        """The WAL upgrade retry covers SQLite's immediate BUSY transition."""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            path = Path(td) / "store.db"
+            locker = sqlite3.connect(str(path), isolation_level=None)
+            try:
+                locker.execute("CREATE TABLE outside(x)")
+                locker.execute("BEGIN IMMEDIATE")
+                locker.execute("INSERT INTO outside VALUES (1)")
+                outcome = []
+
+                def open_store():
+                    try:
+                        conn = connect(str(path))
+                        conn.close()
+                        outcome.append("ok")
+                    except Exception as exc:  # noqa: BLE001 - collected for assertion
+                        outcome.append(exc)
+
+                thread = threading.Thread(target=open_store)
+                thread.start()
+                time.sleep(0.1)
+                locker.execute("COMMIT")
+                thread.join(timeout=3)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(outcome, ["ok"])
+            finally:
+                if locker.in_transaction:
+                    locker.execute("ROLLBACK")
+                locker.close()
+
+    def test_concurrent_cold_connects_serialize_bootstrap(self):
+        """Simultaneous first opens must not race WAL conversion or DDL."""
+        workers = 8
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            path = Path(td) / "store.db"
+            barrier = threading.Barrier(workers)
+            errors = []
+            errors_lock = threading.Lock()
+
+            def open_store():
+                try:
+                    barrier.wait(timeout=5)
+                    conn = connect(str(path), check_same_thread=False)
+                    try:
+                        conn.execute("SELECT COUNT(*) FROM attr").fetchone()
+                    finally:
+                        conn.close()
+                except Exception as exc:  # noqa: BLE001 - collected for assertion
+                    with errors_lock:
+                        errors.append(exc)
+
+            threads = [
+                threading.Thread(target=open_store) for _ in range(workers)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=5)
+            self.assertFalse(any(thread.is_alive() for thread in threads))
+            self.assertEqual(errors, [])
+
+            conn = connect(str(path))
+            try:
+                self.assertEqual(
+                    conn.execute("PRAGMA journal_mode").fetchone()[0].lower(),
+                    "wal")
+                self.assertEqual(
+                    conn.execute("PRAGMA user_version").fetchone()[0],
+                    SCHEMA_VERSION)
+                self.assertGreater(
+                    conn.execute("SELECT COUNT(*) FROM attr").fetchone()[0], 0)
+            finally:
+                conn.close()
 
     def test_foreign_keys_enforced(self):
         with self.assertRaises(sqlite3.IntegrityError):
