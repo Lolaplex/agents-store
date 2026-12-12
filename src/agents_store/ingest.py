@@ -7,8 +7,14 @@ tx stamped with the remote's hlc (ord) and (origin_actor, origin_seq).
 Rules (frontier review 22.11, hardened W03):
 
 - Idempotent: (origin_actor, origin_seq) is unique — redelivery of the
-  same remote tx returns the existing local tx, no new datoms. The
-  dedupe runs BEFORE any write, for scrub ops too.
+  same remote tx never mints a second tx row. Redelivery REPROCESSES
+  datom ops against the current attr registry: datoms once refused as
+  unknown_attr apply late after schema catch-up under the same origin
+  tx, already-present datoms count as dupes, still-refused datoms
+  report refused again (so the ack stays withheld until the op fully
+  applies — opdist relies on this for its redelivery-heals-schema-skew
+  contract). Scrub redelivery dedupes without reprocessing: a tombstone
+  is already final. The dedupe runs BEFORE any write, for scrub ops too.
 - Atomic: op, tx row and every datom/refusal commit together — a crash
   mid-ingest leaves nothing, so replay applies cleanly.
 - Self-echo: ops that originated HERE (actor == local_node_id) and whose
@@ -93,9 +99,21 @@ def _scrub_attr_target(note: str) -> tuple[str, tuple[str, str]] | None:
 
 
 def _refuse(conn, e: str, a: str | None, reason: str, payload) -> None:
+    """Append the audit row — idempotently. Redelivery reprocesses every
+    datom (schema catch-up healing), so the same refusal would otherwise
+    pile up one identical row per retry; exact duplicates carry no
+    information, the first occurrence already records the fact."""
+    payload = None if payload is None else str(payload)
+    dupe = conn.execute(
+        "SELECT 1 FROM refusal WHERE wrapper = ? AND entity IS ? AND attr IS ?"
+        " AND reason = ? AND payload IS ? LIMIT 1",
+        (INGEST_WRAPPER, e, a, reason, payload),
+    ).fetchone()
+    if dupe is not None:
+        return
     conn.execute(
         "INSERT INTO refusal (wrapper, entity, attr, reason, payload) VALUES (?, ?, ?, ?, ?)",
-        (INGEST_WRAPPER, e, a, reason, None if payload is None else str(payload)),
+        (INGEST_WRAPPER, e, a, reason, payload),
     )
 
 
@@ -152,14 +170,29 @@ def ingest(
         # mint a new un-origined local tx (the hub<->spoke echo storm).
         # The check sits inside BEGIN IMMEDIATE: read-then-insert outside
         # the write lock races into a ux_tx_origin IntegrityError.
+        #
+        # A known origin is NOT an early return for datom ops: the first
+        # delivery may have refused datoms against the then-current attr
+        # registry (unknown_attr schema skew), and the ack contract
+        # withholds the ack for exactly that case — so redelivery is the
+        # ONLY healing path. Reprocessing is idempotent (INSERT OR IGNORE
+        # per datom, refusal rows deduped exact-match): what already
+        # applied counts as dupes, what validates now applies late under
+        # the same origin tx, what still refuses reports refused again.
+        # Reporting dupes for never-applied datoms would ack them into a
+        # blackhole (agents-board #271 D2).
         res = None
         row = conn.execute(
             "SELECT id FROM tx WHERE origin_actor = ? AND origin_seq = ?",
             (actor, seq),
         ).fetchone()
         if row is not None:
-            res = IngestResult(tx=row[0], applied=0, dupes=len(items),
-                               refused=0)
+            if op == "scrub":
+                res = IngestResult(tx=row[0], applied=0, dupes=len(items),
+                                   refused=0)
+            else:
+                res = _ingest_datoms(conn, actor, seq, hlc, items,
+                                     op=op, note=note, existing_tx=row[0])
         elif local_node_id and actor == local_node_id:
             # self-echo: minted here; dedupe without a new tx row
             own = conn.execute(
@@ -254,7 +287,12 @@ def _ingest_scrub(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
 
 def _ingest_datoms(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
                    items: list[RemoteDatom], *, op: str,
-                   note: str | None) -> IngestResult:
+                   note: str | None,
+                   existing_tx: int | None = None) -> IngestResult:
+    """Apply a remote datom op. When ``existing_tx`` is set this is a
+    redelivery reprocess: the origin tx row already exists from the first
+    (partial) application and late-validating datoms join that same tx —
+    they ARE members of that remote tx, applied after schema catch-up."""
     from .scrub import _v_hash
     specs = {r[0]: (r[1], r[2]) for r in conn.execute(
         "SELECT name, value_type, cardinality FROM attr")}
@@ -302,11 +340,14 @@ def _ingest_datoms(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
         if len(vs) > 1:
             losers.update((e, a, v) for v in vs if v != max(vs))
 
-    tx_id = conn.execute(
-        "INSERT INTO tx (op, agent, wrapper, note, hlc, origin_actor, origin_seq)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (op, actor, INGEST_WRAPPER, note, hlc, actor, seq),
-    ).lastrowid
+    if existing_tx is not None:
+        tx_id = existing_tx
+    else:
+        tx_id = conn.execute(
+            "INSERT INTO tx (op, agent, wrapper, note, hlc, origin_actor, origin_seq)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (op, actor, INGEST_WRAPPER, note, hlc, actor, seq),
+        ).lastrowid
     # pre-v6 remote ops may carry an empty hlc; fall back to the origin
     # seq so distinct remote txs still get distinct ordering keys
     ord_key = hlc or f"{seq:012d}.{actor}"
