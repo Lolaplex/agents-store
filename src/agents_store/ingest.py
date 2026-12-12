@@ -39,6 +39,11 @@ Rules (frontier review 22.11, hardened W03):
 - Grants are NOT re-checked: the origin already gate-kept the write;
   re-checking would diverge across nodes with different cert state.
   Unknown and never-syncable attrs are skipped loudly as refusal rows.
+- Scrub capability: op='scrub' physically deletes rows on every peer,
+  so callers that ingest REMOTE ops must pass allow_scrub=False when
+  the origin's authority is not established (board #325). The default
+  keeps direct/operator ingest working; a refused scrub is a loud
+  'scrub_capability' refusal row and purges nothing.
 """
 from __future__ import annotations
 
@@ -143,11 +148,22 @@ def ingest(
     note: str | None = None,
     clock=None,
     local_node_id: str | None = None,
+    allow_scrub: bool = True,
 ) -> IngestResult:
     items = _collapse(list(datoms))
     if op not in VALID_OPS:
         _refuse(conn, None, None, "bad_op", f"{op} from {actor}@{seq}")
         return IngestResult(tx=0, applied=0, dupes=0, refused=len(items) or 1)
+    if op == "scrub" and not allow_scrub:
+        # Capability gate (board #325): scrub is the one op that physically
+        # deletes rows on every peer, so a caller that cannot vouch for the
+        # origin's authority passes allow_scrub=False. The refusal row is
+        # the audit trail — the tombstone never lands and nothing is
+        # purged. The dedupe index is untouched, so a later re-delivery
+        # WITH authority (or an operator scrub) still applies.
+        _refuse(conn, None, None, "scrub_capability",
+                f"{actor}@{seq} note={note!r}")
+        return IngestResult(tx=0, applied=0, dupes=0, refused=1)
     if hlc and not is_hlc(hlc):
         # garbage like 'zzzz' would win LWW forever; reject the whole op
         _refuse(conn, None, None, "bad_hlc", hlc)
