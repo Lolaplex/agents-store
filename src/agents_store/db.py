@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import time
 from contextlib import contextmanager
 from importlib import resources
 from pathlib import Path
 
 SCHEMA_VERSION = 8
+_SQLITE_BUSY_PRIMARY = 5
 
 _HISTORY_TABLES = (
     "tx", "lineage", "certificate", "grant_", "refusal", "provenance",
@@ -16,6 +18,97 @@ _HISTORY_TABLES = (
 
 def _sql(name: str) -> str:
     return resources.files("agents_store").joinpath(name).read_text(encoding="utf-8")
+
+
+def _bootstrap_scripts() -> tuple[str, str, str]:
+    return (
+        _sql("schema.sql"),
+        _sql("seed.sql"),
+        resources.files("agents_store.more").joinpath("schema.sql").read_text(encoding="utf-8"),
+    )
+
+
+def _is_busy(exc: sqlite3.OperationalError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return int(code) & 0xFF == _SQLITE_BUSY_PRIMARY
+    # Python 3.10 does not expose sqlite_errorcode.  The journal-mode
+    # transition below raises exactly this message for SQLITE_BUSY.
+    return "database is locked" in str(exc).lower()
+
+
+def _journal_mode(conn: sqlite3.Connection) -> str:
+    row = conn.execute("PRAGMA journal_mode").fetchone()
+    return str(row[0]).lower() if row else ""
+
+
+def _ensure_wal(conn: sqlite3.Connection, timeout: float) -> None:
+    """Enter persistent WAL mode, retrying the conversion busy race.
+
+    Converting a rollback-journal database to WAL needs an exclusive locking
+    transition.  A peer racing that conversion gets an immediate primary
+    SQLITE_BUSY (not a retriable busy-handler wait, and not BUSY_SNAPSHOT).
+    Boundedly retry here because the conversion is the store bootstrap's job;
+    once the winner finishes, followers observe ``wal`` and do no write work.
+    """
+    if _journal_mode(conn) == "wal":
+        return
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    delay = 0.005
+    while True:
+        try:
+            row = conn.execute("PRAGMA journal_mode = WAL").fetchone()
+            if row and str(row[0]).lower() == "wal":
+                return
+            # A non-lock refusal to enter WAL (for example an unsupported VFS)
+            # keeps the historical best-effort behavior instead of spinning.
+            return
+        except sqlite3.OperationalError as exc:
+            if not _is_busy(exc):
+                raise
+            last_error = exc
+        if _journal_mode(conn) == "wal":
+            return
+        if time.monotonic() >= deadline:
+            raise last_error
+        time.sleep(delay)
+        delay = min(delay * 2, 0.05)
+
+
+def _exec_bootstrap(conn: sqlite3.Connection) -> None:
+    """Apply the idempotent schema/seed scripts as one serialized transaction.
+
+    ``executescript()`` itself cannot join a caller transaction — it always
+    commits one first — so the transaction is embedded in the script.  This
+    keeps cold concurrent opens from observing or migrating a half-created
+    schema, while SQLite's busy timeout serializes the contenders.
+    """
+    parts = ["BEGIN IMMEDIATE;"]
+    parts.extend(_bootstrap_scripts())
+    if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+        parts.append(f"PRAGMA user_version = {SCHEMA_VERSION};")
+    parts.append("COMMIT;")
+    try:
+        conn.executescript("\n".join(parts))
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
+def _initialize_schema(conn: sqlite3.Connection) -> None:
+    if _table_sql(conn, "tx") is not None:
+        # existing history: additive column ALTERs first (the v3/v4
+        # backfills and every write path already read datom.ord / tx.hlc),
+        # then versioned migrations in order — each atomic — and only then
+        # schema.sql's unique indexes + v_current: v6 backfills ord before
+        # ux_datom_eav_ord can see ''-dupes.
+        with _migration_tx(conn):
+            _migrate_v6_pre(conn)
+        for migrate in (_migrate_v2, _migrate_v3, _migrate_v4,
+                        _migrate_v5, _migrate_v6, _migrate_v7, _migrate_v8):
+            migrate(conn)
+    _exec_bootstrap(conn)
 
 
 def _schema_ddl(marker: str, terminator: str = ";") -> str:
@@ -281,34 +374,25 @@ def connect(
     path: str | Path = ":memory:",
     *,
     check_same_thread: bool = True,
+    timeout: float = 5.0,
 ) -> sqlite3.Connection:
     """Open (or create) a store database. Idempotent: safe on an existing file.
 
-    check_same_thread=False is for owners that serialize access across
+    ``timeout`` is SQLite's busy timeout in seconds (the Python sqlite3
+    default, spelled out so bootstrap retry uses the same bound).
+    ``check_same_thread=False`` is for owners that serialize access across
     threads themselves (e.g. the serve sync worker holds one conn behind
     a lock shared by the SSE reader and the drain tick).
     """
     conn = sqlite3.connect(
-        str(path), isolation_level=None, check_same_thread=check_same_thread)
-    conn.execute("PRAGMA foreign_keys = ON")
-    if str(path) != ":memory:":
-        conn.execute("PRAGMA journal_mode = WAL")
-    if _table_sql(conn, "tx") is not None:
-        # existing history: additive column ALTERs first (the v3/v4
-        # backfills and every write path already read datom.ord / tx.hlc),
-        # then versioned migrations in order — each atomic — and only then
-        # schema.sql's unique indexes + v_current: v6 backfills ord before
-        # ux_datom_eav_ord can see ''-dupes.
-        with _migration_tx(conn):
-            _migrate_v6_pre(conn)
-        for migrate in (_migrate_v2, _migrate_v3, _migrate_v4,
-                        _migrate_v5, _migrate_v6, _migrate_v7, _migrate_v8):
-            migrate(conn)
-    conn.executescript(_sql("schema.sql"))
-    conn.executescript(_sql("seed.sql"))
-    conn.executescript(
-        resources.files("agents_store.more").joinpath("schema.sql").read_text(encoding="utf-8")
-    )
-    if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        str(path), isolation_level=None, check_same_thread=check_same_thread,
+        timeout=timeout)
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        if str(path) != ":memory:":
+            _ensure_wal(conn, timeout)
+        _initialize_schema(conn)
+    except BaseException:
+        conn.close()
+        raise
     return conn
