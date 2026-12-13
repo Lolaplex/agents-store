@@ -110,6 +110,157 @@ class TestSignerPersistence(unittest.TestCase):
         self.assertIsNone(ops[-1]["origin_sig"])
 
 
+class TestSignatureIntegrityOnMutation(unittest.TestCase):
+    """Whenever stored datoms diverge from the signed wire datoms (ingest
+    collapse/partial refusal/tombstone drop or later physical scrub),
+    tx.origin_signer/origin_sig MUST be cleared so fan-out never broadcasts
+    a broken author signature that deadlocks downstream peers."""
+
+    def setUp(self):
+        self.conn = connect()
+        self.addCleanup(self.conn.close)
+        _seed_title(self.conn)
+        self.conn.execute(
+            "INSERT OR IGNORE INTO attr (name, value_type, cardinality)"
+            " VALUES ('test:status','text','one')")
+        self.conn.execute(
+            "INSERT OR IGNORE INTO attr (name, value_type, cardinality)"
+            " VALUES ('signer_rev:did','text','one')")
+
+    def _tx_sig(self, tx_id: int):
+        return self.conn.execute(
+            "SELECT origin_signer, origin_sig FROM tx WHERE id = ?",
+            (tx_id,)).fetchone()
+
+    def test_card_one_same_ord_clears_origin_sig(self):
+        res = ingest(
+            self.conn, "nodeB", 1, HLC,
+            [("e1", "test:title", "aaa-low", True),
+             ("e1", "test:title", "zzz-high", True)],
+            origin_signer=SIGNER, origin_sig=SIG,
+        )
+        self.assertEqual(res.applied, 1)
+        self.assertEqual(res.refused, 1)
+        self.assertEqual(self._tx_sig(res.tx), (None, None))
+        winner = self.conn.execute(
+            "SELECT v FROM v_current WHERE e = 'e1' AND a = 'test:title'"
+        ).fetchone()
+        self.assertEqual(winner, ("zzz-high",))
+
+    def test_retract_wins_collapse_clears_origin_sig(self):
+        res = ingest(
+            self.conn, "nodeB", 2, HLC,
+            [("e1", "test:title", "same", True),
+             ("e1", "test:title", "same", False)],
+            origin_signer=SIGNER, origin_sig=SIG,
+        )
+        self.assertEqual(res.applied, 1)
+        self.assertEqual(self._tx_sig(res.tx), (None, None))
+
+    def test_partial_unknown_attr_clears_origin_sig(self):
+        res = ingest(
+            self.conn, "nodeB", 3, HLC,
+            [("e1", "test:title", "ok", True),
+             ("e1", "test:unknown_future_attr", "x", True)],
+            origin_signer=SIGNER, origin_sig=SIG,
+        )
+        self.assertEqual(res.applied, 1)
+        self.assertEqual(res.refused, 1)
+        self.assertEqual(self._tx_sig(res.tx), (None, None))
+
+    def test_partial_tombstone_drop_clears_origin_sig(self):
+        from agents_store.scrub import scrub_entity
+
+        scrub_entity(self.conn, "e_dead", ord_key="0000000019000.00000.nodeA")
+        res = ingest(
+            self.conn, "nodeB", 4, HLC,
+            [("e_dead", "test:title", "zombie", True),
+             ("e_alive", "test:title", "ok", True)],
+            origin_signer=SIGNER, origin_sig=SIG,
+        )
+        self.assertEqual(res.applied, 1)
+        self.assertEqual(res.dupes, 1)
+        self.assertEqual(self._tx_sig(res.tx), (None, None))
+
+    def test_non_exact_signed_signer_rev_refuses_atomically(self):
+        res = ingest(
+            self.conn, "nodeB", 5, HLC,
+            [("signer_rev:did:key:z1", "signer_rev:did", "did:key:z1", True),
+             ("signer_rev:did:key:z1", "test:unknown_attr", "x", True)],
+            origin_signer=SIGNER, origin_sig=SIG,
+        )
+        self.assertEqual(res.tx, 0)
+        self.assertEqual(res.applied, 0)
+        self.assertGreaterEqual(res.refused, 1)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM tx").fetchone()[0], 0)
+        reasons = [r[0] for r in self.conn.execute(
+            "SELECT reason FROM refusal").fetchall()]
+        self.assertIn("non_exact_privileged", reasons)
+
+    def test_post_ingest_scrub_entity_clears_only_affected_tx_sig_and_restores_trigger(self):
+        import sqlite3
+        from agents_store.scrub import scrub_entity
+
+        res_multi = ingest(
+            self.conn, "nodeB", 10, HLC,
+            [("e_drop", "test:title", "pii", True),
+             ("e_keep", "test:title", "safe", True)],
+            origin_signer=SIGNER, origin_sig=SIG,
+        )
+        res_other = ingest(
+            self.conn, "nodeB", 11, "0000000017001.00000.nodeB",
+            [("e_other", "test:title", "untouched", True)],
+            origin_signer=SIGNER, origin_sig=SIG,
+        )
+        self.assertEqual(self._tx_sig(res_multi.tx), (SIGNER, SIG))
+        self.assertEqual(self._tx_sig(res_other.tx), (SIGNER, SIG))
+
+        scrub_entity(self.conn, "e_drop", ord_key="0000000018000.00000.nodeA")
+        self.assertEqual(self._tx_sig(res_multi.tx), (None, None))
+        self.assertEqual(self._tx_sig(res_other.tx), (SIGNER, SIG))
+
+        # tx_no_update trigger MUST be restored after scrub
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.conn.execute("UPDATE tx SET note = 'tamper' WHERE id = ?", (res_other.tx,))
+
+    def test_post_ingest_scrub_datoms_hash_and_hmac_clear_only_affected_tx_sig(self):
+        import sqlite3
+        from agents_store.scrub import scrub_datoms
+
+        res_hash = ingest(
+            self.conn, "nodeB", 20, HLC,
+            [("e1", "test:title", "keep-1", True),
+             ("e1", "test:status", "secret-unkeyed", True)],
+            origin_signer=SIGNER, origin_sig=SIG,
+        )
+        res_hmac = ingest(
+            self.conn, "nodeB", 21, "0000000017002.00000.nodeB",
+            [("e2", "test:title", "keep-2", True),
+             ("e2", "test:status", "secret-keyed", True)],
+            origin_signer=SIGNER, origin_sig=SIG,
+        )
+        res_clean = ingest(
+            self.conn, "nodeB", 22, "0000000017003.00000.nodeB",
+            [("e3", "test:title", "clean", True)],
+            origin_signer=SIGNER, origin_sig=SIG,
+        )
+
+        scrub_datoms(self.conn, a="test:status", v="secret-unkeyed",
+                     ord_key="0000000018000.00000.nodeA")
+        self.assertEqual(self._tx_sig(res_hash.tx), (None, None))
+        self.assertEqual(self._tx_sig(res_hmac.tx), (SIGNER, SIG))
+        self.assertEqual(self._tx_sig(res_clean.tx), (SIGNER, SIG))
+
+        scrub_datoms(self.conn, a="test:status", v="secret-keyed",
+                     ord_key="0000000018001.00000.nodeA",
+                     scrub_key=b"k" * 32, key_gen=1)
+        self.assertEqual(self._tx_sig(res_hmac.tx), (None, None))
+        self.assertEqual(self._tx_sig(res_clean.tx), (SIGNER, SIG))
+
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.conn.execute("UPDATE tx SET note = 'tamper' WHERE id = ?", (res_clean.tx,))
+
+
 class TestRecordAuthRefusal(unittest.TestCase):
     def setUp(self):
         self.conn = connect()

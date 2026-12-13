@@ -221,7 +221,9 @@ def ingest(
     origin_signer: str | None = None,
     origin_sig: str | None = None,
 ) -> IngestResult:
-    items = _collapse(list(datoms))
+    raw_datoms = list(datoms)
+    items = _collapse(raw_datoms)
+    collapsed = len(items) != len(raw_datoms)
     if op not in VALID_OPS:
         _refuse(conn, None, None, "bad_op", f"{op} from {actor}@{seq}")
         return IngestResult(tx=0, applied=0, dupes=0, refused=len(items) or 1)
@@ -280,7 +282,7 @@ def ingest(
             else:
                 res = _ingest_datoms(conn, actor, seq, hlc, items,
                                      op=op, note=note, existing_tx=row[0],
-                                     scrub_keys=scrub_keys)
+                                     scrub_keys=scrub_keys, collapsed=collapsed)
         elif local_node_id and actor == local_node_id:
             # self-echo: minted here; dedupe without a new tx row
             own = conn.execute(
@@ -300,7 +302,7 @@ def ingest(
                 res = _ingest_datoms(conn, actor, seq, hlc, items,
                                      op=op, note=note, scrub_keys=scrub_keys,
                                      origin_signer=origin_signer,
-                                     origin_sig=origin_sig)
+                                     origin_sig=origin_sig, collapsed=collapsed)
             if clock is not None and hlc:
                 clock.observe(hlc)
         if own_tx:
@@ -420,7 +422,8 @@ def _ingest_datoms(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
                    existing_tx: int | None = None,
                    scrub_keys=None,
                    origin_signer: str | None = None,
-                   origin_sig: str | None = None) -> IngestResult:
+                   origin_sig: str | None = None,
+                   collapsed: bool = False) -> IngestResult:
     """Apply a remote datom op. When ``existing_tx`` is set this is a
     redelivery reprocess: the origin tx row already exists from the first
     (partial) application and late-validating datoms join that same tx —
@@ -480,35 +483,33 @@ def _ingest_datoms(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
         if len(vs) > 1:
             losers.update((e, a, v) for v in vs if v != max(vs))
 
-    if existing_tx is not None:
-        tx_id = existing_tx
-    else:
-        tx_id = conn.execute(
-            "INSERT INTO tx (op, agent, wrapper, note, hlc, origin_actor, origin_seq,"
-            " origin_signer, origin_sig)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (op, actor, INGEST_WRAPPER, note, hlc, actor, seq,
-             origin_signer, origin_sig),
-        ).lastrowid
+    touches_signer_rev = any(
+        str(e).startswith("signer_rev:") or str(a).startswith("signer_rev:")
+        for e, a, _v, _ad in items)
+
     # pre-v6 remote ops may carry an empty hlc; fall back to the origin
     # seq so distinct remote txs still get distinct ordering keys
     ord_key = hlc or f"{seq:012d}.{actor}"
-    applied = dupes = 0
+    applied = dupes = dropped_tombstone = 0
+    to_insert: list[RemoteDatom] = []
     for e, a, v, added in checked:
         # tombstones gate BEFORE the card-one refusal: a redacted value
         # must not even leave its plaintext in a refusal payload
         scrub_hlc = scrubbed.get(e)
         if scrub_hlc is not None and ord_key <= scrub_hlc:
             dupes += 1  # tombstoned: entity was hard-deleted after this ord
+            dropped_tombstone += 1
             continue
         acut = attr_cut.get(a)
         if acut is not None and ord_key <= acut:
             dupes += 1  # whole-attr scrub covers this ord
+            dropped_tombstone += 1
             continue
         if a in val_attrs:
             vcut = val_cut.get((a, _v_hash(v)))
             if vcut is not None and ord_key <= vcut:
                 dupes += 1  # value-scoped scrub covers this exact value
+                dropped_tombstone += 1
                 continue
         if a in hmac_cut:
             hit = False
@@ -534,11 +535,46 @@ def _ingest_datoms(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
                 continue
             if hit:
                 dupes += 1  # keyed value-scoped scrub covers this value
+                dropped_tombstone += 1
                 continue
         if (e, a, v) in losers:
             _refuse(conn, e, a, "card_one_same_ord", v)
             refused += 1
             continue
+        to_insert.append((e, a, v, added))
+
+    stored_exact = (not collapsed) and (refused == 0) and (dropped_tombstone == 0)
+    if existing_tx is None and origin_signer and stored_exact and to_insert:
+        # Check ux_datom_eav_ord collisions before inserting tx: if any wire
+        # datom already exists under another tx at the same (e, a, v, ord),
+        # INSERT OR IGNORE will skip it and ops_since() would emit a strict
+        # subset of the signed wire datoms.
+        for e, a, v, _added in to_insert:
+            if conn.execute(
+                "SELECT 1 FROM datom WHERE e = ? AND a = ? AND v = ? AND ord = ?",
+                (e, a, v, ord_key),
+            ).fetchone() is not None:
+                stored_exact = False
+                break
+    if (existing_tx is None and touches_signer_rev and origin_signer
+            and not stored_exact):
+        _refuse(conn, None, None, "non_exact_privileged", f"{actor}@{seq}")
+        return IngestResult(tx=0, applied=0, dupes=0,
+                            refused=max(refused, len(items) or 1))
+
+    if existing_tx is not None:
+        tx_id = existing_tx
+    else:
+        tx_signer = origin_signer if stored_exact else None
+        tx_sig = origin_sig if stored_exact else None
+        tx_id = conn.execute(
+            "INSERT INTO tx (op, agent, wrapper, note, hlc, origin_actor, origin_seq,"
+            " origin_signer, origin_sig)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (op, actor, INGEST_WRAPPER, note, hlc, actor, seq,
+             tx_signer, tx_sig),
+        ).lastrowid
+    for e, a, v, added in to_insert:
         conn.execute(
             "INSERT OR IGNORE INTO entity (id, created_tx) VALUES (?, ?)",
             (e, tx_id),
