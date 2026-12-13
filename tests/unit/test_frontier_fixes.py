@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 
 from agents_store import Change, connect
+from agents_store.db import SCHEMA_VERSION
 from agents_store.grant import grant
 from agents_store.hlc import Hlc, MAX_DRIFT_MS, is_hlc, normalize_node_id
 from agents_store.ingest import ingest, ops_since
@@ -110,7 +111,7 @@ class TestRealOldDbs(unittest.TestCase):
         conn = connect(str(path))  # must not raise IntegrityError
         self.assertEqual(Store(conn).view("e1"), {"title": "v2"})
         self.assertEqual(
-            conn.execute("PRAGMA user_version").fetchone()[0], 8)
+            conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
         # ord backfilled per tx; view resolves by max ord
         ords = [r[0] for r in conn.execute(
             "SELECT ord FROM datom WHERE e='e1' ORDER BY tx")]
@@ -128,7 +129,7 @@ class TestRealOldDbs(unittest.TestCase):
         conn = connect(str(path))  # must not raise OperationalError
         self.assertEqual(Store(conn).view("e1"), {"title": "legacy"})
         self.assertEqual(
-            conn.execute("PRAGMA user_version").fetchone()[0], 8)
+            conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
         tx_cols = {r[1] for r in conn.execute("PRAGMA table_info(tx)")}
         self.assertTrue({"hlc", "origin_actor", "origin_seq"} <= tx_cols)
         self.assertIn("'scrub'", conn.execute(

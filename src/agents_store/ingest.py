@@ -176,6 +176,20 @@ def _refuse(conn, e: str, a: str | None, reason: str, payload) -> None:
     )
 
 
+def record_auth_refusal(conn: sqlite3.Connection, actor: str, seq: int,
+                        reason: str, detail: str = "") -> IngestResult:
+    """Audit one signature/authorization refusal WITHOUT touching dedupe.
+
+    Frame-security failures are transport-level rejections, not store
+    content: no tx row lands and the ``(origin_actor, origin_seq)`` dedupe
+    index stays untouched, so a later redelivery of the same op — correctly
+    signed, or after key trust changes — still applies. The refusal row is
+    the auditable evidence that the op was seen and rejected.
+    """
+    _refuse(conn, None, None, reason, f"{actor}@{seq} {detail}".strip())
+    return IngestResult(tx=0, applied=0, dupes=0, refused=1)
+
+
 def _collapse(items: list[RemoteDatom]) -> list[RemoteDatom]:
     """Retract wins on same (e,a,v) within one tx; then card-one
     canonicalize: multiple asserted values for the same (e,a) collapse to
@@ -204,6 +218,8 @@ def ingest(
     local_node_id: str | None = None,
     allow_scrub: bool = True,
     scrub_keys=None,
+    origin_signer: str | None = None,
+    origin_sig: str | None = None,
 ) -> IngestResult:
     items = _collapse(list(datoms))
     if op not in VALID_OPS:
@@ -277,10 +293,14 @@ def ingest(
         if res is None:
             if op == "scrub":
                 res = _ingest_scrub(conn, actor, seq, hlc, note,
-                                    scrub_keys=scrub_keys)
+                                    scrub_keys=scrub_keys,
+                                    origin_signer=origin_signer,
+                                    origin_sig=origin_sig)
             else:
                 res = _ingest_datoms(conn, actor, seq, hlc, items,
-                                     op=op, note=note, scrub_keys=scrub_keys)
+                                     op=op, note=note, scrub_keys=scrub_keys,
+                                     origin_signer=origin_signer,
+                                     origin_sig=origin_sig)
             if clock is not None and hlc:
                 clock.observe(hlc)
         if own_tx:
@@ -293,7 +313,9 @@ def ingest(
 
 
 def _ingest_scrub(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
-                  note: str | None, *, scrub_keys=None) -> IngestResult:
+                  note: str | None, *, scrub_keys=None,
+                  origin_signer: str | None = None,
+                  origin_sig: str | None = None) -> IngestResult:
     """Remote hard-delete tombstone: note carries the entity id, hlc is the
     cutoff. Delete + scrubbed + the ORIGINED scrub tx commit together;
     ops_since ships it back with the foreign origin, so it dedupes at the
@@ -351,9 +373,11 @@ def _ingest_scrub(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
                 (attr, vhash, cutoff))
             _audit(conn, target, "remote scrub")
             tx_id = conn.execute(
-                "INSERT INTO tx (op, agent, wrapper, note, hlc, origin_actor, origin_seq)"
-                " VALUES ('scrub', ?, ?, ?, ?, ?, ?)",
-                (actor, INGEST_WRAPPER, target, cutoff, actor, seq),
+                "INSERT INTO tx (op, agent, wrapper, note, hlc, origin_actor, origin_seq,"
+                " origin_signer, origin_sig)"
+                " VALUES ('scrub', ?, ?, ?, ?, ?, ?, ?, ?)",
+                (actor, INGEST_WRAPPER, target, cutoff, actor, seq,
+                 origin_signer, origin_sig),
             ).lastrowid
             return IngestResult(tx=tx_id, applied=d, dupes=0, refused=0)
         if kind == "hash":
@@ -382,9 +406,10 @@ def _ingest_scrub(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
             (target, cutoff))
         _audit(conn, target, "remote scrub")
     tx_id = conn.execute(
-        "INSERT INTO tx (op, agent, wrapper, note, hlc, origin_actor, origin_seq)"
-        " VALUES ('scrub', ?, ?, ?, ?, ?, ?)",
-        (actor, INGEST_WRAPPER, target, cutoff, actor, seq),
+        "INSERT INTO tx (op, agent, wrapper, note, hlc, origin_actor, origin_seq,"
+        " origin_signer, origin_sig)"
+        " VALUES ('scrub', ?, ?, ?, ?, ?, ?, ?, ?)",
+        (actor, INGEST_WRAPPER, target, cutoff, actor, seq, origin_signer, origin_sig),
     ).lastrowid
     return IngestResult(tx=tx_id, applied=d, dupes=0, refused=0)
 
@@ -393,7 +418,9 @@ def _ingest_datoms(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
                    items: list[RemoteDatom], *, op: str,
                    note: str | None,
                    existing_tx: int | None = None,
-                   scrub_keys=None) -> IngestResult:
+                   scrub_keys=None,
+                   origin_signer: str | None = None,
+                   origin_sig: str | None = None) -> IngestResult:
     """Apply a remote datom op. When ``existing_tx`` is set this is a
     redelivery reprocess: the origin tx row already exists from the first
     (partial) application and late-validating datoms join that same tx —
@@ -457,9 +484,11 @@ def _ingest_datoms(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
         tx_id = existing_tx
     else:
         tx_id = conn.execute(
-            "INSERT INTO tx (op, agent, wrapper, note, hlc, origin_actor, origin_seq)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (op, actor, INGEST_WRAPPER, note, hlc, actor, seq),
+            "INSERT INTO tx (op, agent, wrapper, note, hlc, origin_actor, origin_seq,"
+            " origin_signer, origin_sig)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (op, actor, INGEST_WRAPPER, note, hlc, actor, seq,
+             origin_signer, origin_sig),
         ).lastrowid
     # pre-v6 remote ops may carry an empty hlc; fall back to the origin
     # seq so distinct remote txs still get distinct ordering keys
@@ -596,7 +625,8 @@ def ops_since(
             params.extend([len(prefix), prefix])
         where += f" AND ({local})"
     sql = (
-        "SELECT id, agent, wrapper, op, note, hlc, origin_actor, origin_seq, ts"
+        "SELECT id, agent, wrapper, op, note, hlc, origin_actor, origin_seq, ts,"
+        " origin_signer, origin_sig"
         f" FROM tx WHERE {where} ORDER BY id LIMIT ?")
     known = {r[0] for r in conn.execute("SELECT name FROM attr")}
     out = []
@@ -606,7 +636,7 @@ def ops_since(
         if not rows:
             break
         after = rows[-1][0]
-        for tx_id, agent, wrapper, op, note, hlc, oa, osq, ts in rows:
+        for tx_id, agent, wrapper, op, note, hlc, oa, osq, ts, osigner, osig in rows:
             datoms = [
                 (e, a, v, ad) for e, a, v, ad in conn.execute(
                     "SELECT d.e, d.a, d.v, d.added FROM datom d"
@@ -631,6 +661,8 @@ def ops_since(
                 "op": op,
                 "note": note,
                 "ts": ts,
+                "origin_signer": osigner,
+                "origin_sig": osig,
                 "datoms": [{"e": e, "a": a, "v": v, "added": bool(ad)} for e, a, v, ad in datoms],
             })
             if len(out) >= limit:
