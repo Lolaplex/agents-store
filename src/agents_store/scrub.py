@@ -210,7 +210,7 @@ def _v_hmac(a: str, v: str, key: bytes) -> str:
     HMAC-SHA256[:32 hex] over the attr/value pair, NUL-separated so the
     fingerprint is domain-separated per attr — the same value under two
     attrs never shares a fingerprint. Byte-for-byte the
-    ``agents-oplog-spec`` keyed-fingerprint contract so future spec
+    ``agents-wire`` keyed-fingerprint contract so future spec
     adoption is seamless.
 
     Unlike the legacy unkeyed sha256[:12] fingerprint, a keyed mac is

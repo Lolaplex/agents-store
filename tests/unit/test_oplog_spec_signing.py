@@ -17,7 +17,7 @@ HLC = "0000000017000.00000.nodeB"
 
 SPEC_VECTORS = (
     Path(__file__).resolve().parents[3]
-    / "agents-oplog-spec" / "vectors" / "ingest_conformance.json"
+    / "agents-wire" / "vectors" / "ingest_conformance.json"
 )
 
 
@@ -284,14 +284,14 @@ class TestRecordAuthRefusal(unittest.TestCase):
         self.assertEqual(row[0], "nodeC@5")
 
 
-@unittest.skipUnless(SPEC_VECTORS.is_file(), "sibling agents-oplog-spec checkout unavailable")
+@unittest.skipUnless(SPEC_VECTORS.is_file(), "sibling agents-wire checkout unavailable")
 class TestOplogSpecConformance(unittest.TestCase):
     def test_ingest_conformance_vectors(self):
         import sys
         spec_src = SPEC_VECTORS.parents[1] / "src"
         if str(spec_src) not in sys.path:
             sys.path.insert(0, str(spec_src))
-        from agents_oplog_spec.conformance import run_vector_file
+        from agents_wire.conformance import run_vector_file
 
         stats = run_vector_file(
             lambda: connect(":memory:"),

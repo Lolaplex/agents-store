@@ -15,13 +15,13 @@ ord format: f"{ms:013d}.{counter:05d}.{node}". Properties:
 - counter caps at 99999 — the 05d field would break lexical order at
   100000 — by advancing the millisecond instead.
 
-The implementation is the canonical contract port in ``agents_oplog_spec.hlc``
+The implementation is the canonical contract port in ``agents_wire.hlc``
 (adopted verbatim); this module keeps the historic ``agents_store.hlc``
 symbol names so existing callers do not move.
 """
 from __future__ import annotations
 
-from agents_oplog_spec.hlc import (  # noqa: F401
+from agents_wire.hlc import (  # noqa: F401
     HLC_GLOB,
     MAX_COUNTER,
     MAX_DRIFT_MS,
