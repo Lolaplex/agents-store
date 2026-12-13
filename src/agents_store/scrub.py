@@ -31,6 +31,7 @@ an explicit API/CLI, not through transact().
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import sqlite3
 from dataclasses import dataclass
@@ -185,6 +186,53 @@ def _attr_hash_purge(conn: sqlite3.Connection, a: str, v_hash: str,
         _restore_attr_purge_triggers(conn)
 
 
+def _v_hmac(a: str, v: str, key: bytes) -> str:
+    """Keyed value fingerprint for fleet-keyed value-scoped scrubs:
+    HMAC-SHA256[:32 hex] over the attr/value pair, NUL-separated so the
+    fingerprint is domain-separated per attr — the same value under two
+    attrs never shares a fingerprint. Byte-for-byte the
+    ``agents-oplog-spec`` keyed-fingerprint contract so future spec
+    adoption is seamless.
+
+    Unlike the legacy unkeyed sha256[:12] fingerprint, a keyed mac is
+    NOT dictionary-confirmable without the fleet key: scrubbing a
+    low-entropy value (a name, an email) no longer leaks a confirmable
+    plaintext oracle into the tombstone log. Key management is the
+    fleet's problem (agents-relay host vault); this layer only knows
+    bytes in, fingerprint out.
+    """
+    if not isinstance(key, bytes) or len(key) < 16:
+        raise ValueError("scrub key must be bytes of at least 16 bytes")
+    return hmac.new(key, f"{a}\x00{v}".encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
+def _attr_hmac_purge(conn: sqlite3.Connection, a: str, key: bytes,
+                     mac: str, cutoff: str) -> int:
+    """Keyed value-scoped replay of an 'attr-hmac:v<gen>:a:<hex32>' event:
+    delete only datoms whose stored value HMACs to the pinned mac and
+    whose ord <= cutoff. Mirrors _attr_hash_purge exactly except the
+    fingerprint is keyed — refusal payloads are nulled by the same keyed
+    match so redaction reaches values held only in the audit trail."""
+    _drop_attr_purge_triggers(conn)
+    try:
+        n = 0
+        for (v,) in conn.execute(
+                "SELECT DISTINCT v FROM datom WHERE a = ?", (a,)).fetchall():
+            if _v_hmac(a, v, key) == mac:
+                n += conn.execute(
+                    "DELETE FROM datom WHERE a = ? AND v = ? AND ord <= ?",
+                    (a, v, cutoff)).rowcount
+        for rid, payload in conn.execute(
+                "SELECT id, payload FROM refusal"
+                " WHERE attr = ? AND payload IS NOT NULL", (a,)).fetchall():
+            if _v_hmac(a, payload, key) == mac:
+                conn.execute(
+                    "UPDATE refusal SET payload = NULL WHERE id = ?", (rid,))
+        return n
+    finally:
+        _restore_attr_purge_triggers(conn)
+
+
 def _purge(conn: sqlite3.Connection, e: str, cutoff: str) -> tuple[int, int]:
     """Delete e's datoms with ord <= cutoff, its lineage rows and
     provenance references, and redact refusal payloads for e; the
@@ -288,6 +336,8 @@ def scrub_datoms(
     reason: str = "scrub",
     ord_key: str = "",
     node_id: str = "local",
+    scrub_key: bytes | None = None,
+    key_gen: int = 1,
 ) -> int:
     """Remove all datoms carrying attr `a` (optionally restricted to value
     `v`) across entities — e.g. one leaked secret field everywhere.
@@ -306,7 +356,15 @@ def scrub_datoms(
     try:
         if not ord_key:
             ord_key = _mint_ord(conn, node_id)
-        vhash = "" if v is None else _v_hash(v)
+        keyed = v is not None and scrub_key is not None
+        if keyed:
+            if (not isinstance(key_gen, int) or isinstance(key_gen, bool)
+                    or key_gen < 1):
+                raise ValueError(f"scrub_datoms: bad key_gen {key_gen!r}")
+            mac = _v_hmac(a, v, scrub_key)
+            vhash = f"hmac:v{key_gen}:{mac}"
+        else:
+            vhash = "" if v is None else _v_hash(v)
         already = conn.execute(
             "SELECT hlc FROM scrubbed_attr WHERE a = ? AND vhash = ?",
             (a, vhash)).fetchone()
@@ -319,6 +377,8 @@ def scrub_datoms(
         # matching would diverge under a fingerprint collision)
         if v is None:
             n = _attr_purge(conn, a, cutoff)
+        elif keyed:
+            n = _attr_hmac_purge(conn, a, scrub_key, mac, cutoff)
         else:
             n = _attr_hash_purge(conn, a, vhash, cutoff)
         conn.execute(
@@ -329,9 +389,15 @@ def scrub_datoms(
         # the same delete and the origined tx dedupes the echo. tx is
         # append-only and the envelope broadcasts to every peer, so the
         # note never carries the plaintext value — a v-scoped scrub ships
-        # the attr plus a sha256[:12] fingerprint of v.
-        note = (f"attr:{a}" if v is None
-                else f"attr-hash:{a}:{_v_hash(v)}")
+        # the attr plus a fingerprint of v (keyed HMAC when a fleet key
+        # is given, legacy unkeyed sha256[:12] otherwise). The keyed note
+        # pins the key generation so rotation history replays cleanly.
+        if v is None:
+            note = f"attr:{a}"
+        elif keyed:
+            note = f"attr-hmac:v{key_gen}:{a}:{mac}"
+        else:
+            note = f"attr-hash:{a}:{_v_hash(v)}"
         conn.execute(
             "INSERT INTO tx (op, agent, wrapper, note, hlc)"
             " VALUES ('scrub', ?, ?, ?, ?)",
