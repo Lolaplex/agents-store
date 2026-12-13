@@ -69,7 +69,17 @@ NEVER_SYNC_PREFIXES = ("local:", "secret:", "vault:", "host:")
 
 class ResyncRequired(Exception):
     """ops_since called with a cursor behind the compaction floor: the
-    caller must request a snapshot replay instead of a tail."""
+    caller must request a snapshot replay instead of a tail.
+
+    Carries structured ``.cursor``/``.floor`` metadata (both ints or
+    None) so transport layers can route/log the gap without reparsing
+    the message string. Fully backwards-compatible with the 1-arg form.
+    """
+
+    def __init__(self, message, *, cursor=None, floor=None):
+        super().__init__(message)
+        self.cursor = cursor
+        self.floor = floor
 
 
 @dataclass(frozen=True)
@@ -93,13 +103,57 @@ def _scrub_attr_target(note: str) -> tuple[str, tuple[str, str]] | None:
     """-> (attr, (kind, arg)) for attr-level scrub notes, else None:
     'attr:a[=v]' carries a plain purge spec; 'attr-hash:a:hh' carries a
     sha256[:12] fingerprint of the scrubbed value so replay stays
-    value-scoped without the plaintext ever crossing the wire."""
+    value-scoped without the plaintext ever crossing the wire;
+    'attr-hmac:v<gen>:a:<hex32>' carries a keyed HMAC fingerprint pinned
+    to one fleet key generation. A malformed attr-hmac note parses as
+    ('hmac_bad', target) so ingest refuses it loudly as bad_scrub
+    instead of misparsing garbage as an entity id."""
+    if note.startswith("attr-hmac:"):
+        rest = note[len("attr-hmac:"):]
+        if not rest.startswith("v"):
+            return "", ("hmac_bad", note)
+        rest = rest[1:]
+        gen_text, _, tail = rest.partition(":")
+        try:
+            gen = int(gen_text)
+        except ValueError:
+            gen = 0
+        attr, _, mac = tail.rpartition(":")
+        if (gen < 1 or not attr or len(mac) != 32
+                or mac != mac.lower()
+                or any(c not in "0123456789abcdef" for c in mac)):
+            return "", ("hmac_bad", note)
+        return attr, ("hmac", (gen, mac))
     if note.startswith("attr-hash:"):
         attr, _, h = note[len("attr-hash:"):].rpartition(":")
         return attr, ("hash", h)
     if note.startswith("attr:"):
         spec = note[len("attr:"):]
         return spec.partition("=")[0], ("spec", spec)
+    return None
+
+
+def _lookup_scrub_key(scrub_keys, gen: int):
+    """Resolve fleet scrub key bytes for one generation.
+
+    ``scrub_keys`` is either a mapping ``{int_gen: key_bytes}`` or a
+    callable ``scrub_keys(gen) -> bytes | None``. Anything that is not
+    bytes of at least 16 bytes resolves to None — a malformed vault
+    entry must fail closed exactly like a missing key, never silently
+    key a purge with garbage."""
+    if scrub_keys is None:
+        return None
+    if callable(scrub_keys):
+        try:
+            key = scrub_keys(gen)
+        except Exception:  # noqa: BLE001 - lookup failure == missing key
+            return None
+    else:
+        key = scrub_keys.get(gen)
+        if key is None and not isinstance(gen, str):
+            key = scrub_keys.get(str(gen))
+    if isinstance(key, bytes) and len(key) >= 16:
+        return key
     return None
 
 
@@ -149,6 +203,7 @@ def ingest(
     clock=None,
     local_node_id: str | None = None,
     allow_scrub: bool = True,
+    scrub_keys=None,
 ) -> IngestResult:
     items = _collapse(list(datoms))
     if op not in VALID_OPS:
@@ -208,7 +263,8 @@ def ingest(
                                    refused=0)
             else:
                 res = _ingest_datoms(conn, actor, seq, hlc, items,
-                                     op=op, note=note, existing_tx=row[0])
+                                     op=op, note=note, existing_tx=row[0],
+                                     scrub_keys=scrub_keys)
         elif local_node_id and actor == local_node_id:
             # self-echo: minted here; dedupe without a new tx row
             own = conn.execute(
@@ -220,10 +276,11 @@ def ingest(
                                    refused=0)
         if res is None:
             if op == "scrub":
-                res = _ingest_scrub(conn, actor, seq, hlc, note)
+                res = _ingest_scrub(conn, actor, seq, hlc, note,
+                                    scrub_keys=scrub_keys)
             else:
                 res = _ingest_datoms(conn, actor, seq, hlc, items,
-                                     op=op, note=note)
+                                     op=op, note=note, scrub_keys=scrub_keys)
             if clock is not None and hlc:
                 clock.observe(hlc)
         if own_tx:
@@ -236,7 +293,7 @@ def ingest(
 
 
 def _ingest_scrub(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
-                  note: str | None) -> IngestResult:
+                  note: str | None, *, scrub_keys=None) -> IngestResult:
     """Remote hard-delete tombstone: note carries the entity id, hlc is the
     cutoff. Delete + scrubbed + the ORIGINED scrub tx commit together;
     ops_since ships it back with the foreign origin, so it dedupes at the
@@ -249,7 +306,8 @@ def _ingest_scrub(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
     if not target:
         _refuse(conn, None, None, "bad_scrub", note)
         return IngestResult(tx=0, applied=0, dupes=0, refused=1)
-    from .scrub import _attr_hash_purge, _attr_purge, _audit, _purge, _v_hash
+    from .scrub import (_attr_hash_purge, _attr_hmac_purge, _attr_purge,
+                        _audit, _purge, _v_hash)
     cutoff = hlc or f"{seq:012d}.{actor}"
     attr_target = _scrub_attr_target(target)
     if attr_target is not None:
@@ -258,6 +316,12 @@ def _ingest_scrub(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
         # itself survives). The purge is bounded to ord <= cutoff, the
         # exact set the tombstone gates from now on.
         attr, (kind, arg) = attr_target
+        if kind == "hmac_bad":
+            # a malformed attr-hmac note must refuse loudly here — never
+            # fall through to the entity-scrub path where garbage would
+            # tombstone a phantom entity id
+            _refuse(conn, None, None, "bad_scrub", note)
+            return IngestResult(tx=0, applied=0, dupes=0, refused=1)
         if not attr or (kind == "hash" and not arg):
             # an empty fingerprint is never a real sha256[:12] — and if it
             # were accepted it would write a vhash='' WHOLE-attr tombstone
@@ -268,6 +332,30 @@ def _ingest_scrub(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
         if not _syncable(conn, attr, known):
             _refuse(conn, None, attr, "scrub_forbidden_attr", note)
             return IngestResult(tx=0, applied=0, dupes=0, refused=1)
+        if kind == "hmac":
+            gen, mac = arg
+            key = _lookup_scrub_key(scrub_keys, gen)
+            if key is None:
+                # Missing key = loud refusal, NOT silent pass-through:
+                # purge nothing, write no tombstone, and crucially insert
+                # NO tx row — ux_tx_origin stays untouched so redelivery
+                # heals automatically once the key generation arrives.
+                _refuse(conn, None, attr, "missing_scrub_key",
+                        f"{actor}@{seq} gen=v{gen} attr={attr}")
+                return IngestResult(tx=0, applied=0, dupes=0, refused=1)
+            d = _attr_hmac_purge(conn, attr, key, mac, cutoff)
+            vhash = f"hmac:v{gen}:{mac}"
+            conn.execute(
+                "INSERT INTO scrubbed_attr (a, vhash, hlc) VALUES (?, ?, ?)"
+                " ON CONFLICT(a, vhash) DO UPDATE SET hlc = MAX(hlc, excluded.hlc)",
+                (attr, vhash, cutoff))
+            _audit(conn, target, "remote scrub")
+            tx_id = conn.execute(
+                "INSERT INTO tx (op, agent, wrapper, note, hlc, origin_actor, origin_seq)"
+                " VALUES ('scrub', ?, ?, ?, ?, ?, ?)",
+                (actor, INGEST_WRAPPER, target, cutoff, actor, seq),
+            ).lastrowid
+            return IngestResult(tx=tx_id, applied=d, dupes=0, refused=0)
         if kind == "hash":
             d = _attr_hash_purge(conn, attr, arg, cutoff)
             vhash = arg
@@ -304,12 +392,13 @@ def _ingest_scrub(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
 def _ingest_datoms(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
                    items: list[RemoteDatom], *, op: str,
                    note: str | None,
-                   existing_tx: int | None = None) -> IngestResult:
+                   existing_tx: int | None = None,
+                   scrub_keys=None) -> IngestResult:
     """Apply a remote datom op. When ``existing_tx`` is set this is a
     redelivery reprocess: the origin tx row already exists from the first
     (partial) application and late-validating datoms join that same tx —
     they ARE members of that remote tx, applied after schema catch-up."""
-    from .scrub import _v_hash
+    from .scrub import _v_hash, _v_hmac
     specs = {r[0]: (r[1], r[2]) for r in conn.execute(
         "SELECT name, value_type, cardinality FROM attr")}
     known = set(specs)
@@ -321,9 +410,17 @@ def _ingest_datoms(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
     # deterministic fingerprint the purge replayed.
     attr_cut: dict[str, str] = {}
     val_cut: dict[tuple[str, str], str] = {}
+    hmac_cut: dict[str, list] = {}
     for a, vhash, h in conn.execute(
             "SELECT a, vhash, hlc FROM scrubbed_attr"):
-        if vhash:
+        if vhash.startswith("hmac:v"):
+            try:
+                gen = int(vhash[len("hmac:v"):].split(":", 1)[0])
+                mac = vhash.rsplit(":", 1)[1]
+            except (ValueError, IndexError):
+                continue  # malformed tombstone row gates nothing
+            hmac_cut.setdefault(a, []).append((gen, mac, h))
+        elif vhash:
             val_cut[(a, vhash)] = h
         else:
             attr_cut[a] = h
@@ -384,6 +481,31 @@ def _ingest_datoms(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
             if vcut is not None and ord_key <= vcut:
                 dupes += 1  # value-scoped scrub covers this exact value
                 continue
+        if a in hmac_cut:
+            hit = False
+            missing = False
+            for gen, mac, hcut in hmac_cut[a]:
+                if ord_key > hcut:
+                    continue  # post-cutoff write is legitimate new data
+                key = _lookup_scrub_key(scrub_keys, gen)
+                if key is None:
+                    # FAIL CLOSED: without the key we cannot prove this
+                    # value is not the scrubbed one — silently applying
+                    # could resurrect redacted content, so the datom
+                    # refuses loudly and redelivery heals once the key
+                    # generation is in the vault.
+                    missing = True
+                    break
+                if _v_hmac(a, v, key) == mac:
+                    hit = True
+                    break
+            if missing:
+                _refuse(conn, e, a, "missing_scrub_key", f"gen=v{gen}")
+                refused += 1
+                continue
+            if hit:
+                dupes += 1  # keyed value-scoped scrub covers this value
+                continue
         if (e, a, v) in losers:
             _refuse(conn, e, a, "card_one_same_ord", v)
             refused += 1
@@ -405,6 +527,15 @@ def _ingest_datoms(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
 
 
 def floor_tx(conn: sqlite3.Connection) -> int:
+    """The compaction floor: tx ids at or below it are no longer served.
+
+    Honest v1 contract: agents-store v1 is bounded-full-history — NO
+    producer in the current suite ever advances floor_tx, so in practice
+    it stays 0 and ops_since serves the complete log. A nonzero floor
+    cannot be solved by resetting the peer cursor to 0 (that cursor is
+    exactly what raises ResyncRequired); closing the gap requires the
+    future snapshot protocol, which is why cursor-reset remains the
+    documented-but-insufficient escape hatch rather than a solution."""
     row = conn.execute(
         "SELECT value FROM meta WHERE key = 'floor_tx'").fetchone()
     return int(row[0]) if row else 0
@@ -445,9 +576,11 @@ def ops_since(
     if isinstance(local_origins, (str, bytes)):
         raise TypeError(
             "ops_since: local_origins must be a non-string sequence of prefixes")
-    if since_tx < floor_tx(conn):
+    fl = floor_tx(conn)
+    if since_tx < fl:
         raise ResyncRequired(
-            f"cursor {since_tx} behind floor_tx {floor_tx(conn)}")
+            f"cursor {since_tx} behind floor_tx {fl}",
+            cursor=since_tx, floor=fl)
     where = "id > ?"
     params: list = []
     if origin_only:
