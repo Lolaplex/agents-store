@@ -42,7 +42,7 @@ from .hlc import Hlc, HLC_GLOB, is_hlc, normalize_node_id
 SCRUB_WRAPPER = "scrub"
 _DELETE_TRIGGERS = (
     "datom_no_delete", "datom_no_update", "lineage_no_delete",
-    "provenance_no_delete", "refusal_no_update",
+    "provenance_no_delete", "refusal_no_update", "tx_no_update",
 )
 
 
@@ -97,7 +97,7 @@ def _prov_mentions(out_ref: str, in_refs: str, e: str) -> bool:
         return False
 
 
-_ATTR_PURGE_TRIGGERS = ("datom_no_delete", "datom_no_update", "refusal_no_update")
+_ATTR_PURGE_TRIGGERS = ("datom_no_delete", "datom_no_update", "refusal_no_update", "tx_no_update")
 
 
 def _drop_attr_purge_triggers(conn: sqlite3.Connection) -> None:
@@ -110,6 +110,14 @@ def _restore_attr_purge_triggers(conn: sqlite3.Connection) -> None:
     for trig in _ATTR_PURGE_TRIGGERS:
         conn.execute(
             _schema_ddl(f"CREATE TRIGGER IF NOT EXISTS {trig}", "END;"))
+
+
+def _invalidate_tx_sigs(conn: sqlite3.Connection, tx_ids) -> None:
+    for tx_id in sorted({int(t) for t in tx_ids}):
+        conn.execute(
+            "UPDATE tx SET origin_signer = NULL, origin_sig = NULL"
+            " WHERE id = ? AND (origin_signer IS NOT NULL OR origin_sig IS NOT NULL)",
+            (tx_id,))
 
 
 def _attr_purge(conn: sqlite3.Connection, a: str, cutoff: str) -> int:
@@ -126,9 +134,14 @@ def _attr_purge(conn: sqlite3.Connection, a: str, cutoff: str) -> int:
     diverge from the gate under a fingerprint collision."""
     _drop_attr_purge_triggers(conn)
     try:
+        affected = [r[0] for r in conn.execute(
+            "SELECT DISTINCT tx FROM datom WHERE a = ? AND ord <= ?",
+            (a, cutoff)).fetchall()]
         n = conn.execute(
             "DELETE FROM datom WHERE a = ? AND ord <= ?",
             (a, cutoff)).rowcount
+        if n > 0:
+            _invalidate_tx_sigs(conn, affected)
         conn.execute(
             "UPDATE refusal SET payload = NULL WHERE attr = ?", (a,))
         return n
@@ -169,12 +182,18 @@ def _attr_hash_purge(conn: sqlite3.Connection, a: str, v_hash: str,
     _drop_attr_purge_triggers(conn)
     try:
         n = 0
+        affected = []
         for (v,) in conn.execute(
                 "SELECT DISTINCT v FROM datom WHERE a = ?", (a,)).fetchall():
             if _v_hash(v) == v_hash:
+                affected.extend(r[0] for r in conn.execute(
+                    "SELECT DISTINCT tx FROM datom WHERE a = ? AND v = ? AND ord <= ?",
+                    (a, v, cutoff)).fetchall())
                 n += conn.execute(
                     "DELETE FROM datom WHERE a = ? AND v = ? AND ord <= ?",
                     (a, v, cutoff)).rowcount
+        if affected:
+            _invalidate_tx_sigs(conn, affected)
         for rid, payload in conn.execute(
                 "SELECT id, payload FROM refusal"
                 " WHERE attr = ? AND payload IS NOT NULL", (a,)).fetchall():
@@ -191,7 +210,7 @@ def _v_hmac(a: str, v: str, key: bytes) -> str:
     HMAC-SHA256[:32 hex] over the attr/value pair, NUL-separated so the
     fingerprint is domain-separated per attr — the same value under two
     attrs never shares a fingerprint. Byte-for-byte the
-    ``agents-oplog-spec`` keyed-fingerprint contract so future spec
+    ``agents-wire`` keyed-fingerprint contract so future spec
     adoption is seamless.
 
     Unlike the legacy unkeyed sha256[:12] fingerprint, a keyed mac is
@@ -216,12 +235,18 @@ def _attr_hmac_purge(conn: sqlite3.Connection, a: str, key: bytes,
     _drop_attr_purge_triggers(conn)
     try:
         n = 0
+        affected = []
         for (v,) in conn.execute(
                 "SELECT DISTINCT v FROM datom WHERE a = ?", (a,)).fetchall():
             if _v_hmac(a, v, key) == mac:
+                affected.extend(r[0] for r in conn.execute(
+                    "SELECT DISTINCT tx FROM datom WHERE a = ? AND v = ? AND ord <= ?",
+                    (a, v, cutoff)).fetchall())
                 n += conn.execute(
                     "DELETE FROM datom WHERE a = ? AND v = ? AND ord <= ?",
                     (a, v, cutoff)).rowcount
+        if affected:
+            _invalidate_tx_sigs(conn, affected)
         for rid, payload in conn.execute(
                 "SELECT id, payload FROM refusal"
                 " WHERE attr = ? AND payload IS NOT NULL", (a,)).fetchall():
@@ -247,8 +272,13 @@ def _purge(conn: sqlite3.Connection, e: str, cutoff: str) -> tuple[int, int]:
     cross the wire, so their wholesale deletion stays convergent."""
     _drop_purge_triggers(conn)
     try:
+        affected = [r[0] for r in conn.execute(
+            "SELECT DISTINCT tx FROM datom WHERE e = ? AND ord <= ?",
+            (e, cutoff)).fetchall()]
         d = conn.execute(
             "DELETE FROM datom WHERE e = ? AND ord <= ?", (e, cutoff)).rowcount
+        if d > 0:
+            _invalidate_tx_sigs(conn, affected)
         l = conn.execute(
             "DELETE FROM lineage WHERE child = ? OR parent = ?", (e, e)).rowcount
         if conn.execute(

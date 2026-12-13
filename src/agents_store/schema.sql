@@ -23,7 +23,9 @@ CREATE TABLE IF NOT EXISTS tx (
   note    TEXT,
   hlc           TEXT,    -- ordering key of this tx (local mint or remote origin)
   origin_actor  TEXT,    -- set only for ingested remote ops
-  origin_seq    INTEGER  -- sender-local tx id, dedupe key with origin_actor
+  origin_seq    INTEGER, -- sender-local tx id, dedupe key with origin_actor
+  origin_signer TEXT,    -- did:key of the op-log envelope signer (oplog-sig-ed25519/1)
+  origin_sig    TEXT     -- unpadded base64url ed25519 signature over the signing preimage
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_tx_origin ON tx(origin_actor, origin_seq)
   WHERE origin_actor IS NOT NULL;

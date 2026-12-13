@@ -17,6 +17,7 @@ import hashlib
 import unittest
 
 from agents_store import Change, connect
+from agents_store.db import SCHEMA_VERSION
 from agents_store.ingest import cursor, ingest, ops_since
 from agents_store.scrub import scrub_datoms, scrub_entity
 from agents_store.store import Store
@@ -425,7 +426,7 @@ class TestMigrationV8(unittest.TestCase):
         self.assertIsNotNone(row)
         self.assertIn("vhash", row[0])
         self.assertEqual(
-            conn.execute("PRAGMA user_version").fetchone()[0], 8)
+            conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
 
     def test_scrubbed_attr_pk_allows_whole_and_value_rows(self):
         conn = connect()

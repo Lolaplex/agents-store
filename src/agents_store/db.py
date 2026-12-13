@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from importlib import resources
 from pathlib import Path
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 _SQLITE_BUSY_PRIMARY = 5
 
 _HISTORY_TABLES = (
@@ -106,7 +106,8 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
         with _migration_tx(conn):
             _migrate_v6_pre(conn)
         for migrate in (_migrate_v2, _migrate_v3, _migrate_v4,
-                        _migrate_v5, _migrate_v6, _migrate_v7, _migrate_v8):
+                        _migrate_v5, _migrate_v6, _migrate_v7, _migrate_v8,
+                        _migrate_v9):
             migrate(conn)
     _exec_bootstrap(conn)
 
@@ -368,6 +369,23 @@ def _migrate_v8(conn: sqlite3.Connection) -> None:
     with _migration_tx(conn):
         conn.execute(_schema_ddl("CREATE TABLE IF NOT EXISTS scrubbed_attr"))
         conn.execute("PRAGMA user_version = 8")
+
+
+def _migrate_v9(conn: sqlite3.Connection) -> None:
+    """Op-frame signing provenance: tx.origin_signer/origin_sig (D3).
+
+    Purely additive: nullable columns, no backfill — pre-v9 txs simply have
+    no signature provenance, which is exactly what they were.
+    """
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= 9:
+        return
+    with _migration_tx(conn):
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(tx)")}
+        if cols and "origin_signer" not in cols:
+            conn.execute("ALTER TABLE tx ADD COLUMN origin_signer TEXT")
+        if cols and "origin_sig" not in cols:
+            conn.execute("ALTER TABLE tx ADD COLUMN origin_sig TEXT")
+        conn.execute("PRAGMA user_version = 9")
 
 
 def connect(
