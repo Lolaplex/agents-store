@@ -7,6 +7,10 @@ from .contracts import (
     DomainViolationId, KindSpec, PutResult, WriteRefusal, Wrapper,
 )
 from .db import connect
+from .compaction import compact, compact_store, compaction_floor
+from .snapshot import (
+    SnapshotError, export_snapshot, floor_ord, head_ord, install_snapshot,
+)
 from .registry import (
     Registry,
     RegistryError,
@@ -27,7 +31,9 @@ except _PackageNotFoundError:  # a source checkout that was never installed
 __all__ = [
     "AttrSpec", "Capability", "CapabilityPath", "Change", "Datom", "DomainProvider", "GapFill",
     "DomainViolationId", "KindSpec", "PutResult", "WriteRefusal", "Wrapper",
-    "connect", "Registry", "RegistryError",
+    "connect", "compact", "compact_store", "compaction_floor",
+    "export_snapshot", "floor_ord", "head_ord", "install_snapshot", "SnapshotError",
+    "Registry", "RegistryError",
     "KERNEL_PROPOSAL_SHA256", "MORE_FRAMEWORK_PIN",
     "kernel_artifact_types", "kernel_proposal_sha256",
     "kernel_relation_reverse_names", "kernel_relation_types",

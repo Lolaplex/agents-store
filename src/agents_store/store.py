@@ -284,6 +284,8 @@ class Store:
                     derive.on_transact(self, {(d.e, d.a) for d in applied})
                 finally:
                     self._deriving = False
+            from .ingest import advance_snapshot_head
+            advance_snapshot_head(self.conn, self.node_id, tx_id)
             if own:
                 self.conn.execute("COMMIT")
             return TxResult(tx=tx_id, entity=minted, applied=tuple(applied),
@@ -388,6 +390,65 @@ class Store:
         return _ingest(
             self.conn, actor, seq, hlc, datoms, op=op, note=note,
             clock=self._clock, local_node_id=self.local_node_id)
+
+    def apply_remote_op(self, op, *, actor: str | None = None):
+        """Ingest one distributor/wire op mapping.
+
+        ``ops_since`` rows use ``origin_actor``/``origin_seq`` while wire
+        envelopes use ``actor``/``seq``; both shapes carry ``hlc``, ``op``,
+        ``note`` and datom objects. A locally minted tail row has no actor of
+        its own, so the caller passes the sender id as ``actor``.
+        """
+        if not hasattr(op, "get"):
+            raise ValueError("apply_remote_op: op must be a mapping")
+        origin_actor = actor or op.get("actor") or op.get("origin_actor")
+        seq = op.get("seq", op.get("origin_seq"))
+        if origin_actor is None:
+            raise ValueError("apply_remote_op: actor is required for a locally minted op")
+        if seq is None:
+            raise ValueError("apply_remote_op: op carries no seq/origin_seq")
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+            raise ValueError("apply_remote_op: seq must be a non-negative integer")
+        datoms = []
+        for d in op.get("datoms", []):
+            if hasattr(d, "get"):
+                datoms.append((d["e"], d["a"], d["v"], d["added"]))
+            else:
+                e, a, v, added = d
+                datoms.append((e, a, v, added))
+        return self.ingest(
+            origin_actor, seq, op.get("hlc", ""), datoms,
+            op=op.get("op") or "assert", note=op.get("note"))
+
+    def floor_ord(self) -> int:
+        """Snapshot-protocol compaction floor watermark for this store."""
+        from .snapshot import floor_ord as _floor_ord
+        return _floor_ord(self.conn)
+
+    def head_ord(self) -> int:
+        """Snapshot-protocol head watermark for this store."""
+        from .snapshot import head_ord as _head_ord
+        return _head_ord(self.conn)
+
+    def export_snapshot(self, secret_key_bytes: bytes, *, plane: str,
+                        plane_id: str, origin_host_id: str,
+                        issued_at: int | None = None) -> dict[str, Any]:
+        """Export this store's signed live-state snapshot."""
+        from .snapshot import export_snapshot as _export_snapshot
+        return _export_snapshot(
+            self.conn, secret_key_bytes, plane=plane, plane_id=plane_id,
+            origin_host_id=origin_host_id, issued_at=issued_at)
+
+    def install_snapshot(self, snapshot, *, trusted_signers=None,
+                         expected_plane: str | None = None,
+                         expected_plane_id: str | None = None,
+                         allow_downgrade: bool = False) -> dict[str, Any]:
+        """Verify and atomically install a signed live-state snapshot."""
+        from .snapshot import install_snapshot as _install_snapshot
+        return _install_snapshot(
+            self.conn, snapshot, trusted_signers=trusted_signers,
+            expected_plane=expected_plane, expected_plane_id=expected_plane_id,
+            allow_downgrade=allow_downgrade)
 
     def find(self, a: str, v: Any = None, *, prefix: str | None = None) -> list[str]:
         """Entities whose current value of `a` equals `v` (or, with `prefix=`,
