@@ -47,11 +47,14 @@ this module owns semantics):
   write. Unknown and never-syncable attrs are skipped loudly as
   refusal rows. `ops_since(cursor)` is the tail the distributor drains;
   `cursor()` is the resume point.
-- `scrub.py` — the only path that deletes datom rows (privileged
+- `scrub.py` — the redaction path that deletes datom rows (privileged
   operator tooling, never via `transact()`): drops append-only triggers
   inside a guarded section, deletes, restores them, and writes a
   PII-free `tx(op='scrub')` + `scrubbed(e,T)` tombstone first so synced
   peers replay the same scrub and can never resurrect the content.
+  The only other physical datom replacement path is verified snapshot
+  installation (`snapshot.py`): signature/plane/head checks must pass
+  before its trigger-guarded atomic state replacement runs.
 - Current state is the `v_current` view keyed by `ord`
   (`db.py`); raw `store.db` files never file-sync — only ops move.
 

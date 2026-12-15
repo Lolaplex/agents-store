@@ -60,6 +60,7 @@ from .store import _valid_text
 RemoteDatom = tuple[str, str, str, bool]
 
 INGEST_WRAPPER = "sync"
+SNAPSHOT_WRAPPER = "snapshot"
 
 # attr names starting with these prefixes never cross the wire, in either
 # direction — enforced here so agents-sync can stay store-agnostic.
@@ -174,6 +175,35 @@ def _refuse(conn, e: str, a: str | None, reason: str, payload) -> None:
         "INSERT INTO refusal (wrapper, entity, attr, reason, payload) VALUES (?, ?, ?, ?, ?)",
         (INGEST_WRAPPER, e, a, reason, payload),
     )
+
+
+def advance_snapshot_head(conn: sqlite3.Connection, actor: str, seq: int) -> None:
+    """Advance the installed snapshot plane head for the snapshot origin.
+
+    ``head_ord`` is a plane watermark, not a local SQLite rowid: once a
+    snapshot is installed the local tx sequence may already contain rows and
+    can no longer represent it. Only ops carrying the snapshot origin host's
+    actor id participate in that ordinal sequence. Other actors still ingest
+    normally; they simply do not move this watermark.
+    """
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq < 0:
+        return
+    row = conn.execute(
+        "SELECT value FROM meta WHERE key = 'snapshot_origin_host_id'").fetchone()
+    if row is None or row[0] != actor:
+        return
+    head = conn.execute(
+        "SELECT value FROM meta WHERE key = 'head_ord'").fetchone()
+    if head is None:
+        return
+    try:
+        current = int(head[0])
+    except (TypeError, ValueError):
+        return
+    if seq > current:
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('head_ord', ?)",
+            (str(seq),))
 
 
 def record_auth_refusal(conn: sqlite3.Connection, actor: str, seq: int,
@@ -305,6 +335,8 @@ def ingest(
                                      origin_sig=origin_sig, collapsed=collapsed)
             if clock is not None and hlc:
                 clock.observe(hlc)
+        if res.refused == 0:
+            advance_snapshot_head(conn, actor, seq)
         if own_tx:
             conn.execute("COMMIT")
         return res
@@ -673,6 +705,8 @@ def ops_since(
             break
         after = rows[-1][0]
         for tx_id, agent, wrapper, op, note, hlc, oa, osq, ts, osigner, osig in rows:
+            if wrapper == SNAPSHOT_WRAPPER:
+                continue  # snapshot install state is not an origin op; the signed snapshot lane carries it
             datoms = [
                 (e, a, v, ad) for e, a, v, ad in conn.execute(
                     "SELECT d.e, d.a, d.v, d.added FROM datom d"
