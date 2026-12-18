@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
 from agents_store.contracts import DomainViolationId, WriteRefusal
-from agents_store.domains.more_violations import more_violation_registry
+from agents_store.domain_providers.more_violations import more_violation_registry
 from agents_store.more.events import EVENT_TYPES, Event
 from agents_store.more.log import EventLog, Refused
 from agents_store.more.store_bridge import StoreWriteRefused

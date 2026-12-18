@@ -88,7 +88,8 @@ History queries walk `datom` by entity/tx; `v_current` is always derivable.
    - `agents_store.capabilities` — Capability factories
    - `agents_store.violation_ids` — DomainViolationId factories
    - `agents_store.domains` — DomainProvider factories (name + write/read ops
-     + refusal ids; first-party `more` registers here)
+     + refusal ids; first-party providers live in `agents_store.domain_providers`,
+     with legacy `agents_store.domains.<provider>` imports retained)
    Two registrants of the same id are a loud collision, never a silent
    overwrite. Kernel violation ids from the vendored
    `more/kernel-proposal.json` are reserved: a domain must not register one

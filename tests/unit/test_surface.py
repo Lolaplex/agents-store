@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from agents_store import WriteRefusal, connect
-from agents_store.domains.more import factory as more_factory
+from agents_store.domain_providers.more import factory as more_factory
 from agents_store.registry import DOMAIN_GROUP, Registry, RegistryError
 from agents_store.surface import (
     OP_NOT_SUPPORTED,

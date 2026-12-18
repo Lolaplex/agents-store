@@ -225,7 +225,8 @@ Lives in **agents-store**, not the board. agents-store is the semantic kernel
 (minted IDs, datoms, grants, mediators). Domains plug in as providers:
 
 - Entry-point group `agents_store.domains` (see `docs/ARCHITECTURE.md`).
-- First provider: **more** (`agents_store.domains.more`) — append goes through
+- First provider: **more** (`agents_store.domain_providers.more`; legacy
+  `agents_store.domains.more` remains compatible) — append goes through
   `EventLog.append` / `store_bridge` → `Store.transact`.
 - Domain-neutral CLI: `agents-store append --domain more --actor <did> …`,
   `agents-store domains`.
