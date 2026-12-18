@@ -1,8 +1,8 @@
 """MORe provider kernel violation registry (relation projection ids)."""
 import unittest
 
-from agents_store.domains.more import factory as more_factory
-from agents_store.domains.more_violations import (
+from agents_store.domain_providers.more import factory as more_factory
+from agents_store.domain_providers.more_violations import (
     RELATION_VIOLATION_IDS,
     more_violation_registry,
 )

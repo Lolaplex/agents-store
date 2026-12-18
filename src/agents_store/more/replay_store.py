@@ -11,7 +11,7 @@ import sqlite3
 
 from agents_store.contracts import WriteRefusal
 from agents_store.db import connect
-from agents_store.domains.more import MoreDomain
+from agents_store.domain_providers.more import MoreDomain
 from agents_store.more.log import EventLog
 from agents_store.more.profile import Profile, load_profile
 from agents_store.more.replay import (
