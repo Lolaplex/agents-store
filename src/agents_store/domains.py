@@ -32,6 +32,7 @@ __all__ = [
     "SCHED_RUN_ATTRS",
     "A2A_ATTRS",
     "SIGNER_REV_ATTRS",
+    "MISSION_ATTRS",
     "FLEET_KEY_ATTRS",
     "USER_KEY_ATTRS",
     "ALL_ATTRS",
@@ -310,6 +311,22 @@ FLEET_KEY_ATTRS = {
     "fleet_key:active": ("bool", "one"),
 }
 
+MISSION_ATTRS = {
+    # klanker#390 (MISSION-1): durable curated project layer. One mission =
+    # one ``mission:<id>`` entity. ``mission:meta``/``mission:summary`` are
+    # one-blob JSON facts (same concurrency rule as inbox:task — v_current
+    # must never interleave two writers' halves); participants, milestones
+    # and links are cardinality-many items that carry their own ids inside
+    # the value so manual correction ops (merge/split/move_link) can
+    # retract exactly one item. All correction ops are non-destructive:
+    # dismissed/merged missions keep every datom in the append-only log.
+    "mission:meta": ("json", "one"),
+    "mission:summary": ("json", "one"),
+    "mission:participant": ("text", "many"),
+    "mission:milestone": ("json", "many"),
+    "mission:link": ("json", "many"),
+}
+
 USER_KEY_ATTRS = {
     # klanker#340: User-plane signer pin (uid -> did:key). Replicates across
     # the owner's fleet so every host pins the user's signing DID.
@@ -317,7 +334,7 @@ USER_KEY_ATTRS = {
     "user_key:did": ("text", "one"),
 }
 
-ALL_ATTRS = {**MSG_ATTRS, **MIGRATE_ATTRS, **NOTIF_ATTRS, **NOTIF_PREF_ATTRS, **MAP_ATTRS, **BOARD_ATTRS, **STATE_ATTRS, **INBOX_ATTRS, **UFILE_ATTRS, **ARTIFACT_ATTRS, **SCHED_RUN_ATTRS, **A2A_ATTRS, **SIGNER_REV_ATTRS, **FLEET_KEY_ATTRS, **USER_KEY_ATTRS}
+ALL_ATTRS = {**MSG_ATTRS, **MIGRATE_ATTRS, **NOTIF_ATTRS, **NOTIF_PREF_ATTRS, **MAP_ATTRS, **BOARD_ATTRS, **STATE_ATTRS, **INBOX_ATTRS, **UFILE_ATTRS, **ARTIFACT_ATTRS, **SCHED_RUN_ATTRS, **A2A_ATTRS, **SIGNER_REV_ATTRS, **FLEET_KEY_ATTRS, **MISSION_ATTRS, **USER_KEY_ATTRS}
 
 
 def ensure_domains(conn) -> None:
