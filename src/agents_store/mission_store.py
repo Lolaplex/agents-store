@@ -38,7 +38,7 @@ from .ingest import ingest
 MISSION_PREFIX = "mission:"
 
 MISSION_STATUSES = {"active", "waiting", "blocked", "done", "archived"}
-LINK_KINDS = {"task", "artifact", "evidence"}
+LINK_KINDS = {"task", "artifact", "evidence", "thread", "repo", "pr", "issue"}
 MILESTONE_KINDS = {"decision", "outcome", "note", "start", "close", "correction"}
 
 SUMMARY_KEYS = ("decisions", "outcomes", "open_questions", "next_action")

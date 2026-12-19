@@ -154,6 +154,19 @@ class MissionStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(MissionError, "link not on mission"):
             remove_link(self.conn, mid, link["link"]["id"])
 
+    def test_mission_ref_link_kinds_roundtrip(self):
+        mid = self.make()["mission_id"]
+        for kind, ref in (
+            ("thread", "thread-1"), ("repo", "repo-1"),
+            ("pr", "pr-1"), ("issue", "issue-1"),
+        ):
+            add_link(self.conn, mid, kind=kind, ref=ref)
+        got = {(l["kind"], l["ref"]) for l in get_mission(self.conn, mid)["links"]}
+        self.assertEqual(got, {
+            ("thread", "thread-1"), ("repo", "repo-1"),
+            ("pr", "pr-1"), ("issue", "issue-1"),
+        })
+
     def test_move_link(self):
         a = self.make(title="a")
         b = self.make(title="b")
