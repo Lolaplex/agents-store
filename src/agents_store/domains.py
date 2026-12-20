@@ -325,6 +325,22 @@ MISSION_ATTRS = {
     "mission:participant": ("text", "many"),
     "mission:milestone": ("json", "many"),
     "mission:link": ("json", "many"),
+    # klanker#396 (MISSION-2): per-mission outcome budgets. One json blob on
+    # the mission entity: {token_budget, time_budget_s, max_parallel_children,
+    # stop_condition, spent_tokens, elapsed_s, paused, paused_reason}. Writers
+    # update the blob atomically so spend accounting never interleaves.
+    "mission:budget": ("json", "one"),
+}
+
+
+NEEDS_YOU_ATTRS = {
+    # klanker#396: unified "Needs You" queue. One ``needs_you:<id>`` entity
+    # per item; the meta blob carries {id, type, title, recommended_action,
+    # evidence_ref, blocking_mission_id, created_at, status, resolution}.
+    # type in approval|secret|decision|review|blocker|budget; status in
+    # open|snoozed|resolved. One json blob per entity so concurrent writers
+    # never interleave halves (same rule as inbox:task / mission:meta).
+    "needs_you:meta": ("json", "one"),
 }
 
 USER_KEY_ATTRS = {
@@ -334,7 +350,7 @@ USER_KEY_ATTRS = {
     "user_key:did": ("text", "one"),
 }
 
-ALL_ATTRS = {**MSG_ATTRS, **MIGRATE_ATTRS, **NOTIF_ATTRS, **NOTIF_PREF_ATTRS, **MAP_ATTRS, **BOARD_ATTRS, **STATE_ATTRS, **INBOX_ATTRS, **UFILE_ATTRS, **ARTIFACT_ATTRS, **SCHED_RUN_ATTRS, **A2A_ATTRS, **SIGNER_REV_ATTRS, **FLEET_KEY_ATTRS, **MISSION_ATTRS, **USER_KEY_ATTRS}
+ALL_ATTRS = {**MSG_ATTRS, **MIGRATE_ATTRS, **NOTIF_ATTRS, **NOTIF_PREF_ATTRS, **MAP_ATTRS, **BOARD_ATTRS, **STATE_ATTRS, **INBOX_ATTRS, **UFILE_ATTRS, **ARTIFACT_ATTRS, **SCHED_RUN_ATTRS, **A2A_ATTRS, **SIGNER_REV_ATTRS, **FLEET_KEY_ATTRS, **MISSION_ATTRS, **NEEDS_YOU_ATTRS, **USER_KEY_ATTRS}
 
 
 def ensure_domains(conn) -> None:

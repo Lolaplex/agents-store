@@ -14,6 +14,7 @@ from agents_store.domains import (
     INBOX_ATTRS,
     MAP_ATTRS,
     MISSION_ATTRS,
+    NEEDS_YOU_ATTRS,
     MIGRATE_ATTRS,
     MSG_ATTRS,
     NOTIF_ATTRS,
@@ -42,6 +43,7 @@ _GROUPS = (
     A2A_ATTRS,
     SIGNER_REV_ATTRS,
     FLEET_KEY_ATTRS,
+    NEEDS_YOU_ATTRS,
     USER_KEY_ATTRS,
 )
 
@@ -52,7 +54,8 @@ def test_group_sizes_and_all_attrs_exact_union():
     assert len(NOTIF_ATTRS) == 21
     assert len(NOTIF_PREF_ATTRS) == 5
     assert len(MAP_ATTRS) == 7
-    assert len(MISSION_ATTRS) == 5
+    assert len(MISSION_ATTRS) == 6
+    assert len(NEEDS_YOU_ATTRS) == 1
     assert len(BOARD_ATTRS) == 1
     assert len(INBOX_ATTRS) == 2
     assert len(UFILE_ATTRS) == 9
@@ -64,8 +67,8 @@ def test_group_sizes_and_all_attrs_exact_union():
     assert len(FLEET_KEY_ATTRS) == 5
     assert len(USER_KEY_ATTRS) == 2
     names = [name for group in _GROUPS for name in group]
-    assert len(names) == 135
-    assert len(set(names)) == 135
+    assert len(names) == 137
+    assert len(set(names)) == 137
     assert set(ALL_ATTRS) == set(names)
 
 

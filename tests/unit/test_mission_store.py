@@ -52,6 +52,7 @@ class MissionStoreTests(unittest.TestCase):
             "mission:participant": ("text", "many"),
             "mission:milestone": ("json", "many"),
             "mission:link": ("json", "many"),
+            "mission:budget": ("json", "one"),
         })
 
     def test_create_and_read_roundtrip(self):
