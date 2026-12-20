@@ -35,6 +35,12 @@ __all__ = [
     "MISSION_ATTRS",
     "FLEET_KEY_ATTRS",
     "USER_KEY_ATTRS",
+    "USER_DEVICE_ATTRS",
+    "USER_WS_ATTRS",
+    "WS_MEMBER_ATTRS",
+    "USER_SPECIALIST_ATTRS",
+    "CHAT_SESSION_ATTRS",
+    "CHAT_MSG_ATTRS",
     "ALL_ATTRS",
     "ensure_domains",
     "more_factory",
@@ -350,7 +356,67 @@ USER_KEY_ATTRS = {
     "user_key:did": ("text", "one"),
 }
 
-ALL_ATTRS = {**MSG_ATTRS, **MIGRATE_ATTRS, **NOTIF_ATTRS, **NOTIF_PREF_ATTRS, **MAP_ATTRS, **BOARD_ATTRS, **STATE_ATTRS, **INBOX_ATTRS, **UFILE_ATTRS, **ARTIFACT_ATTRS, **SCHED_RUN_ATTRS, **A2A_ATTRS, **SIGNER_REV_ATTRS, **FLEET_KEY_ATTRS, **MISSION_ATTRS, **NEEDS_YOU_ATTRS, **USER_KEY_ATTRS}
+USER_DEVICE_ATTRS = {
+    "user_device:device_id": ("text", "one"),
+    "user_device:pubkey": ("text", "one"),
+    "user_device:label": ("text", "one"),
+    "user_device:capabilities": ("json", "one"),
+    "user_device:status": ("text", "one"),
+    "user_device:excluded_workspaces": ("json", "one"),
+    "user_device:sync_mode": ("text", "one"),
+    "user_device:paired_at": ("instant", "one"),
+    "user_device:revoked_at": ("instant", "one"),
+}
+
+USER_WS_ATTRS = {
+    "user_ws:workspace_id": ("text", "one"),
+    "user_ws:role": ("text", "one"),
+    "user_ws:hub_url": ("text", "one"),
+    "user_ws:grant_sig": ("text", "one"),
+    "user_ws:status": ("text", "one"),
+    "user_ws:joined_at": ("instant", "one"),
+}
+
+WS_MEMBER_ATTRS = {
+    "ws_member:uid": ("text", "one"),
+    "ws_member:role": ("text", "one"),
+    "ws_member:granted_by": ("text", "one"),
+    "ws_member:grant_sig": ("text", "one"),
+    "ws_member:status": ("text", "one"),
+    "ws_member:updated_at": ("instant", "one"),
+}
+
+USER_SPECIALIST_ATTRS = {
+    "user_specialist:slug": ("text", "one"),
+    "user_specialist:name": ("text", "one"),
+    "user_specialist:role_prompt": ("text", "one"),
+    "user_specialist:avatar": ("text", "one"),
+    "user_specialist:model": ("text", "one"),
+    "user_specialist:enabled": ("bool", "one"),
+    "user_specialist:updated_at": ("instant", "one"),
+}
+
+CHAT_SESSION_ATTRS = {
+    "chat_session:uid": ("text", "one"),
+    "chat_session:workspace_id": ("text", "one"),
+    "chat_session:session_id": ("text", "one"),
+    "chat_session:ts": ("instant", "one"),
+    "chat_session:model": ("text", "one"),
+    "chat_session:telemetry": ("json", "one"),
+}
+
+CHAT_MSG_ATTRS = {
+    "chat_msg:uid": ("text", "one"),
+    "chat_msg:workspace_id": ("text", "one"),
+    "chat_msg:session_id": ("text", "one"),
+    "chat_msg:role": ("text", "one"),
+    "chat_msg:content": ("text", "one"),
+    "chat_msg:ts": ("instant", "one"),
+    "chat_msg:model": ("text", "one"),
+    "chat_msg:telemetry": ("json", "one"),
+}
+
+ALL_ATTRS = {**MSG_ATTRS, **MIGRATE_ATTRS, **NOTIF_ATTRS, **NOTIF_PREF_ATTRS, **MAP_ATTRS, **BOARD_ATTRS, **STATE_ATTRS, **INBOX_ATTRS, **UFILE_ATTRS, **ARTIFACT_ATTRS, **SCHED_RUN_ATTRS, **A2A_ATTRS, **SIGNER_REV_ATTRS, **FLEET_KEY_ATTRS, **MISSION_ATTRS, **NEEDS_YOU_ATTRS, **USER_KEY_ATTRS, **USER_DEVICE_ATTRS, **USER_WS_ATTRS, **WS_MEMBER_ATTRS, **USER_SPECIALIST_ATTRS, **CHAT_SESSION_ATTRS, **CHAT_MSG_ATTRS}
 
 
 def ensure_domains(conn) -> None:

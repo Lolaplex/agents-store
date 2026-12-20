@@ -348,6 +348,7 @@ class Store:
 
     def view(self, e: str, *, tx: int | None = None) -> dict[str, Any]:
         out: dict[str, Any] = {}
+        many_attrs: set[str] = set()
         for a, v in self._current_rows(e, None, bound=tx):
             spec = self._spec(a)
             if spec is None:  # attr row removed later? cannot happen (attr is append-only vocab)
@@ -355,10 +356,14 @@ class Store:
             value_type, cardinality = spec
             val = _decode(value_type, v)
             if cardinality == "many":
+                many_attrs.add(a)
                 out.setdefault(a, []).append(val)
             else:
                 out[a] = val
-        return {k: tuple(v) if isinstance(v, list) else v for k, v in out.items()}
+        return {
+            k: tuple(v) if k in many_attrs else v
+            for k, v in out.items()
+        }
 
     def history(self, e: str) -> list[Datom]:
         rows = self.conn.execute(
