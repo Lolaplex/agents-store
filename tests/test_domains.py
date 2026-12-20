@@ -4,7 +4,10 @@ from pathlib import Path
 
 import pytest
 
+from agents_store import Change
 from agents_store.db import connect
+from agents_store.ingest import ingest, ops_since
+from agents_store.store import Store
 from agents_store.domains import (
     A2A_ATTRS,
     ALL_ATTRS,
@@ -23,7 +26,13 @@ from agents_store.domains import (
     SIGNER_REV_ATTRS,
     STATE_ATTRS,
     UFILE_ATTRS,
+    USER_DEVICE_ATTRS,
     USER_KEY_ATTRS,
+    USER_SPECIALIST_ATTRS,
+    USER_WS_ATTRS,
+    WS_MEMBER_ATTRS,
+    CHAT_MSG_ATTRS,
+    CHAT_SESSION_ATTRS,
     ensure_domains,
 )
 
@@ -45,6 +54,12 @@ _GROUPS = (
     FLEET_KEY_ATTRS,
     NEEDS_YOU_ATTRS,
     USER_KEY_ATTRS,
+    USER_DEVICE_ATTRS,
+    USER_WS_ATTRS,
+    WS_MEMBER_ATTRS,
+    USER_SPECIALIST_ATTRS,
+    CHAT_SESSION_ATTRS,
+    CHAT_MSG_ATTRS,
 )
 
 
@@ -66,9 +81,15 @@ def test_group_sizes_and_all_attrs_exact_union():
     assert len(SIGNER_REV_ATTRS) == 4
     assert len(FLEET_KEY_ATTRS) == 5
     assert len(USER_KEY_ATTRS) == 2
+    assert len(USER_DEVICE_ATTRS) == 9
+    assert len(USER_WS_ATTRS) == 6
+    assert len(WS_MEMBER_ATTRS) == 6
+    assert len(USER_SPECIALIST_ATTRS) == 7
+    assert len(CHAT_SESSION_ATTRS) == 6
+    assert len(CHAT_MSG_ATTRS) == 8
     names = [name for group in _GROUPS for name in group]
-    assert len(names) == 137
-    assert len(set(names)) == 137
+    assert len(names) == 179
+    assert len(set(names)) == 179
     assert set(ALL_ATTRS) == set(names)
 
 
@@ -100,6 +121,13 @@ def test_attr_shapes_are_valid_and_syncable():
         ("user_key:did", ("text", "one")),
         ("mission:meta", ("json", "one")),
         ("mission:link", ("json", "many")),
+        ("user_device:capabilities", ("json", "one")),
+        ("user_device:paired_at", ("instant", "one")),
+        ("user_ws:grant_sig", ("text", "one")),
+        ("ws_member:updated_at", ("instant", "one")),
+        ("user_specialist:enabled", ("bool", "one")),
+        ("chat_session:telemetry", ("json", "one")),
+        ("chat_msg:content", ("text", "one")),
     ],
 )
 def test_canonical_attr_representatives(name, spec):
@@ -158,3 +186,234 @@ def test_legacy_domain_provider_import_path_remains_compatible():
     assert legacy_more.factory().name == "more"
     assert more_factory().name == "more"
     assert legacy_violations.more_violation_registry()
+
+
+def test_own1_domain_schemas_exact():
+    assert USER_DEVICE_ATTRS == {
+        "user_device:device_id": ("text", "one"),
+        "user_device:pubkey": ("text", "one"),
+        "user_device:label": ("text", "one"),
+        "user_device:capabilities": ("json", "one"),
+        "user_device:status": ("text", "one"),
+        "user_device:excluded_workspaces": ("json", "one"),
+        "user_device:sync_mode": ("text", "one"),
+        "user_device:paired_at": ("instant", "one"),
+        "user_device:revoked_at": ("instant", "one"),
+    }
+    assert USER_WS_ATTRS == {
+        "user_ws:workspace_id": ("text", "one"),
+        "user_ws:role": ("text", "one"),
+        "user_ws:hub_url": ("text", "one"),
+        "user_ws:grant_sig": ("text", "one"),
+        "user_ws:status": ("text", "one"),
+        "user_ws:joined_at": ("instant", "one"),
+    }
+    assert WS_MEMBER_ATTRS == {
+        "ws_member:uid": ("text", "one"),
+        "ws_member:role": ("text", "one"),
+        "ws_member:granted_by": ("text", "one"),
+        "ws_member:grant_sig": ("text", "one"),
+        "ws_member:status": ("text", "one"),
+        "ws_member:updated_at": ("instant", "one"),
+    }
+    assert USER_SPECIALIST_ATTRS == {
+        "user_specialist:slug": ("text", "one"),
+        "user_specialist:name": ("text", "one"),
+        "user_specialist:role_prompt": ("text", "one"),
+        "user_specialist:avatar": ("text", "one"),
+        "user_specialist:model": ("text", "one"),
+        "user_specialist:enabled": ("bool", "one"),
+        "user_specialist:updated_at": ("instant", "one"),
+    }
+    assert CHAT_SESSION_ATTRS == {
+        "chat_session:uid": ("text", "one"),
+        "chat_session:workspace_id": ("text", "one"),
+        "chat_session:session_id": ("text", "one"),
+        "chat_session:ts": ("instant", "one"),
+        "chat_session:model": ("text", "one"),
+        "chat_session:telemetry": ("json", "one"),
+    }
+    assert CHAT_MSG_ATTRS == {
+        "chat_msg:uid": ("text", "one"),
+        "chat_msg:workspace_id": ("text", "one"),
+        "chat_msg:session_id": ("text", "one"),
+        "chat_msg:role": ("text", "one"),
+        "chat_msg:content": ("text", "one"),
+        "chat_msg:ts": ("instant", "one"),
+        "chat_msg:model": ("text", "one"),
+        "chat_msg:telemetry": ("json", "one"),
+    }
+
+
+def _own1_store(path):
+    conn = connect(path, check_same_thread=False)
+    ensure_domains(conn)
+    return conn, Store(conn, "nodeA")
+
+
+def _write_entity(store, entity, values):
+    result = store.transact(
+        [Change(e=None, a=a, v=v) for a, v in values.items()],
+        wrapper="store",
+        entity=entity,
+    )
+    assert result.entity == entity
+    assert result.refusals == ()
+    return result
+
+
+def test_own1_roundtrip_store_writes_and_lifecycle_update(tmp_path):
+    conn, store = _own1_store(tmp_path / "store.db")
+    try:
+        device = "user_device:own1-test-device"
+        device_values = {
+            "user_device:device_id": "dev-felixpc",
+            "user_device:pubkey": "ed25519:device-public-key",
+            "user_device:label": "FelixPC",
+            "user_device:capabilities": {"compute": True, "filesystem": True},
+            "user_device:status": "active",
+            "user_device:excluded_workspaces": ["ws-private"],
+            "user_device:sync_mode": "full",
+            "user_device:paired_at": "2026-12-20T00:00:00Z",
+        }
+        _write_entity(store, device, device_values)
+        assert store.view(device) == device_values
+
+        store.transact(
+            [
+                Change(e=device, a="user_device:status", v="revoked"),
+                Change(e=device, a="user_device:revoked_at", v="2026-12-20T01:00:00Z"),
+            ],
+            wrapper="store",
+        )
+        view = store.view(device)
+        assert view["user_device:status"] == "revoked"
+        assert view["user_device:revoked_at"] == "2026-12-20T01:00:00Z"
+        assert any(
+            d.a == "user_device:status" and d.v == "active" and not d.added
+            for d in store.history(device)
+        )
+
+        user_ws = "user_ws:own1-test-catalog-entry"
+        user_ws_values = {
+            "user_ws:workspace_id": "ws-alpha",
+            "user_ws:role": "owner",
+            "user_ws:hub_url": "https://hub.example.test",
+            "user_ws:grant_sig": "sig-workspace-grant",
+            "user_ws:status": "active",
+            "user_ws:joined_at": "2026-12-20T00:05:00Z",
+        }
+        _write_entity(store, user_ws, user_ws_values)
+        assert store.view(user_ws) == user_ws_values
+
+        member = "ws_member:own1-test-membership"
+        member_values = {
+            "ws_member:uid": "uid-alice",
+            "ws_member:role": "owner",
+            "ws_member:granted_by": "uid-alice",
+            "ws_member:grant_sig": "sig-owner-grant",
+            "ws_member:status": "active",
+            "ws_member:updated_at": "2026-12-20T00:10:00Z",
+        }
+        _write_entity(store, member, member_values)
+        assert store.view(member) == member_values
+
+        specialist = "user_specialist:own1-test-specialist"
+        specialist_values = {
+            "user_specialist:slug": "researcher",
+            "user_specialist:name": "Researcher",
+            "user_specialist:role_prompt": "Research deeply and cite sources.",
+            "user_specialist:avatar": "avatar:researcher",
+            "user_specialist:model": "model-default",
+            "user_specialist:enabled": True,
+            "user_specialist:updated_at": "2026-12-20T00:15:00Z",
+        }
+        _write_entity(store, specialist, specialist_values)
+        assert store.view(specialist) == specialist_values
+
+        session = "chat_session:own1-test-session"
+        session_values = {
+            "chat_session:uid": "uid-alice",
+            "chat_session:workspace_id": "ws-alpha",
+            "chat_session:session_id": "ses-continuum-1",
+            "chat_session:ts": "2026-12-20T00:20:00Z",
+            "chat_session:model": "model-default",
+            "chat_session:telemetry": {"turns": 2},
+        }
+        _write_entity(store, session, session_values)
+        assert store.view(session) == session_values
+
+        message = "chat_msg:own1-test-message"
+        message_values = {
+            "chat_msg:uid": "uid-alice",
+            "chat_msg:workspace_id": "ws-alpha",
+            "chat_msg:session_id": "ses-continuum-1",
+            "chat_msg:role": "user",
+            "chat_msg:content": "hello continuum",
+            "chat_msg:ts": "2026-12-20T00:21:00Z",
+            "chat_msg:model": "model-default",
+            "chat_msg:telemetry": {"tokens_in": 3},
+        }
+        _write_entity(store, message, message_values)
+        assert store.view(message) == message_values
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "attr,bad_value",
+    [
+        ("user_device:paired_at", "not-an-instant"),
+        ("user_specialist:enabled", "yes"),
+        ("chat_msg:telemetry", object()),
+    ],
+)
+def test_own1_value_validation_refuses_bad_types(tmp_path, attr, bad_value):
+    conn, store = _own1_store(tmp_path / "store.db")
+    try:
+        seed = _write_entity(store, "user_device:validation-target", {
+            "user_device:device_id": "dev-validation",
+        })
+        result = store.transact(
+            [Change(e=seed.entity, a=attr, v=bad_value)],
+            wrapper="store",
+        )
+        assert [r.reason for r in result.refusals] == ["bad_value"]
+        assert attr not in store.view(seed.entity)
+    finally:
+        conn.close()
+
+
+def test_own1_opsync_roundtrip_preserves_wire_values(tmp_path):
+    src_conn, src_store = _own1_store(tmp_path / "source.db")
+    dst_conn, dst_store = _own1_store(tmp_path / "destination.db")
+    try:
+        entity = "chat_msg:own1-synced-message"
+        values = {
+            "chat_msg:uid": "uid-alice",
+            "chat_msg:workspace_id": "ws-alpha",
+            "chat_msg:session_id": "ses-continuum-1",
+            "chat_msg:role": "assistant",
+            "chat_msg:content": "synced reply",
+            "chat_msg:ts": "2026-12-20T00:30:00Z",
+            "chat_msg:model": "model-default",
+            "chat_msg:telemetry": {"tokens_out": 7, "trace": {"span": "turn-1"}},
+        }
+        _write_entity(src_store, entity, values)
+        ops = ops_since(src_conn, 0)
+        assert any(d["a"] == "chat_msg:telemetry" for op in ops for d in op["datoms"])
+        for op in ops:
+            result = ingest(
+                dst_conn,
+                op["origin_actor"] or "nodeA",
+                op["origin_seq"],
+                op["hlc"],
+                [(d["e"], d["a"], d["v"], d["added"]) for d in op["datoms"]],
+                op=op["op"],
+                note=op["note"],
+            )
+            assert result.refused == 0
+        assert dst_store.view(entity) == values
+    finally:
+        src_conn.close()
+        dst_conn.close()
