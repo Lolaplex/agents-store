@@ -82,14 +82,14 @@ def test_group_sizes_and_all_attrs_exact_union():
     assert len(FLEET_KEY_ATTRS) == 5
     assert len(USER_KEY_ATTRS) == 2
     assert len(USER_DEVICE_ATTRS) == 9
-    assert len(USER_WS_ATTRS) == 6
+    assert len(USER_WS_ATTRS) == 7
     assert len(WS_MEMBER_ATTRS) == 6
     assert len(USER_SPECIALIST_ATTRS) == 7
     assert len(CHAT_SESSION_ATTRS) == 6
     assert len(CHAT_MSG_ATTRS) == 8
     names = [name for group in _GROUPS for name in group]
-    assert len(names) == 179
-    assert len(set(names)) == 179
+    assert len(names) == 180
+    assert len(set(names)) == 180
     assert set(ALL_ATTRS) == set(names)
 
 
@@ -207,6 +207,7 @@ def test_own1_domain_schemas_exact():
         "user_ws:grant_sig": ("text", "one"),
         "user_ws:status": ("text", "one"),
         "user_ws:joined_at": ("instant", "one"),
+        "user_ws:origin_host_id": ("text", "one"),
     }
     assert WS_MEMBER_ATTRS == {
         "ws_member:uid": ("text", "one"),

@@ -18,6 +18,7 @@ from agents_wire.errors import SnapshotError, WireError
 from agents_wire.snapshot import build_snapshot_envelope, verify_snapshot
 
 from .db import _schema_ddl
+from .hlc import Hlc, HLC_GLOB
 from .ingest import NEVER_SYNC_PREFIXES, SNAPSHOT_WRAPPER, cursor, floor_tx
 from .store import _valid_text
 
@@ -263,6 +264,128 @@ def _replace_syncable_state(
     return tx_id
 
 
+def _int_or_zero(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _capture_user_ws_tombstones(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT e, a, v FROM v_current"
+        " WHERE e >= 'user_ws:' AND e < 'user_ws;'"
+        " AND a >= 'user_ws:' AND a < 'user_ws;'"
+        " ORDER BY e, a, v"
+    ).fetchall()
+    attrs_by_entity: dict[str, dict[str, str]] = {}
+    for e, a, v in rows:
+        attrs_by_entity.setdefault(e, {})[a] = v
+
+    tombstones: dict[str, dict[str, Any]] = {}
+    for e, attrs in attrs_by_entity.items():
+        status = attrs.get("user_ws:status", "")
+        if status not in ("deleted", "archived"):
+            continue
+        row = conn.execute(
+            "SELECT MAX(ord) FROM datom"
+            " WHERE e = ? AND a >= 'user_ws:' AND a < 'user_ws;'",
+            (e,),
+        ).fetchone()
+        tombstones[e] = {
+            "status": status,
+            "epoch": _int_or_zero(attrs.get("user_ws:lifecycle_epoch")),
+            "deleted_at": attrs.get("user_ws:deleted_at"),
+            "workspace_id": attrs.get("user_ws:workspace_id"),
+            "attrs": attrs,
+            "max_ord": (row[0] if row and row[0] else ""),
+        }
+    return tombstones
+
+
+def _snapshot_user_ws_attrs(
+    rows: list[dict[str, Any]],
+    entities: Iterable[str],
+) -> dict[str, dict[str, str]]:
+    wanted = set(entities)
+    out = {e: {} for e in wanted}
+    for row in rows:
+        e, a = row["e"], row["a"]
+        if e in wanted and a.startswith("user_ws:"):
+            out[e][a] = row["v"]
+    return out
+
+
+def _post_baseline_ord(
+    conn: sqlite3.Connection,
+    baseline_ord: str,
+    local_ords: Iterable[str],
+) -> str:
+    clock = Hlc("snapshot")
+    row = conn.execute(
+        "SELECT MAX(hlc) FROM tx WHERE hlc GLOB ?", (HLC_GLOB,)
+    ).fetchone()
+    if row and row[0]:
+        clock.observe(row[0])
+    local_keys = [key for key in local_ords if key]
+    for key in local_keys:
+        clock.observe(key)
+    candidate = clock.tick()
+    upper = max([baseline_ord, *local_keys])
+    if candidate <= upper:
+        candidate = upper + "0"
+    return candidate
+
+
+def _preserve_user_ws_tombstones(
+    conn: sqlite3.Connection,
+    rows: list[dict[str, Any]],
+    envelope: Mapping[str, Any],
+    tombstones: dict[str, dict[str, Any]],
+) -> None:
+    if not tombstones:
+        return
+    snapshot_attrs = _snapshot_user_ws_attrs(rows, tombstones)
+    preserved: dict[str, tuple[dict[str, Any], dict[str, str]]] = {}
+    for e, local in tombstones.items():
+        snap = snapshot_attrs.get(e, {})
+        snap_status = snap.get("user_ws:status", "")
+        snap_epoch = _int_or_zero(snap.get("user_ws:lifecycle_epoch"))
+        newer_lifecycle = (
+            snap_epoch > local["epoch"]
+            and snap_status in ("active", "deleted", "archived")
+        )
+        if not newer_lifecycle:
+            preserved[e] = (local, snap)
+    if not preserved:
+        return
+
+    baseline_ord = f"{int(envelope['head_ord']):012d}"
+    ord_key = _post_baseline_ord(
+        conn, baseline_ord, (local["max_ord"] for local, _snap in preserved.values())
+    )
+    tx_id = conn.execute(
+        "INSERT INTO tx (op, agent, wrapper, note, hlc) VALUES (?, ?, ?, ?, ?)",
+        (
+            "assert",
+            envelope["origin_host_id"],
+            SNAPSHOT_WRAPPER,
+            f"snapshot-ed25519/1 user-ws-tombstone-preserve head={envelope['head_ord']}",
+            ord_key,
+        ),
+    ).lastrowid
+    for e, (local, _snap) in preserved.items():
+        conn.execute(
+            "INSERT OR IGNORE INTO entity (id, created_tx) VALUES (?, ?)",
+            (e, tx_id),
+        )
+        for a, v in sorted(local["attrs"].items()):
+            conn.execute(
+                "INSERT INTO datom (e, a, v, tx, added, ord) VALUES (?, ?, ?, ?, 1, ?)",
+                (e, a, v, tx_id, ord_key),
+            )
+
+
 def install_snapshot(
     conn: sqlite3.Connection,
     snapshot: Mapping[str, Any],
@@ -301,9 +424,11 @@ def install_snapshot(
         conn.execute("SAVEPOINT agents_store_snapshot_install")
     try:
         current_head = head_ord(conn)
-        if not allow_downgrade and envelope["head_ord"] < current_head:
-            raise SnapshotError("$.head_ord: snapshot head is below the local head")
+        if not allow_downgrade and current_head > 0 and envelope["head_ord"] <= current_head:
+            raise SnapshotError("$.head_ord: snapshot head is below or equal to the local head")
+        tombstones = _capture_user_ws_tombstones(conn)
         tx_id = _replace_syncable_state(conn, rows, envelope)
+        _preserve_user_ws_tombstones(conn, rows, envelope, tombstones)
         _set_meta(conn, META_FLOOR_ORD, envelope["floor_ord"])
         _set_meta(conn, META_HEAD_ORD, envelope["head_ord"])
         _set_meta(conn, "floor_tx", envelope["floor_ord"])

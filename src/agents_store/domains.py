@@ -375,6 +375,7 @@ USER_WS_ATTRS = {
     "user_ws:grant_sig": ("text", "one"),
     "user_ws:status": ("text", "one"),
     "user_ws:joined_at": ("instant", "one"),
+    "user_ws:origin_host_id": ("text", "one"),
 }
 
 WS_MEMBER_ATTRS = {

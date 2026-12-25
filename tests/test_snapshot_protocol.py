@@ -9,6 +9,7 @@ from agents_wire.snapshot import build_snapshot_envelope
 
 from agents_store import Change, compact_store, compaction_floor, connect, head_ord
 from agents_store.code_hash import code_hash_for_impl_ref
+from agents_store.domains import ensure_domains
 from agents_store.grant import grant
 from agents_store.ingest import ResyncRequired, cursor, ops_since
 from agents_store.store import Store
@@ -86,6 +87,64 @@ def export50(store: Store, conn, *, seed=SIGNER_SEED, issued_at=1000):
         origin_host_id="nodeA",
         issued_at=issued_at,
     )
+
+
+def ensure_user_ws_test_attrs(conn):
+    ensure_domains(conn)
+    for name, value_type in (
+        ("user_ws:lifecycle_epoch", "int"),
+        ("user_ws:deleted_at", "instant"),
+    ):
+        conn.execute(
+            "INSERT OR IGNORE INTO attr (name, value_type, cardinality, doc)"
+            " VALUES (?, ?, 'one', 'snapshot lifecycle test attr')",
+            (name, value_type),
+        )
+
+
+def write_user_ws_state(conn, entity, values, *, ord_key="000000000004"):
+    tx_id = conn.execute(
+        "INSERT INTO tx (op, agent, wrapper, note, hlc) VALUES (?, ?, ?, ?, ?)",
+        ("assert", "test", "test", "user-ws lifecycle fixture", ord_key),
+    ).lastrowid
+    conn.execute("INSERT INTO entity (id, created_tx) VALUES (?, ?)", (entity, tx_id))
+    for attr, value in sorted(values.items()):
+        conn.execute(
+            "INSERT INTO datom (e, a, v, tx, added, ord) VALUES (?, ?, ?, ?, 1, ?)",
+            (entity, attr, str(value), tx_id, ord_key),
+        )
+    return tx_id
+
+
+def user_ws_snapshot_datoms(entity, *, status, epoch, deleted_at=None):
+    rows = [
+        {"e": entity, "a": "user_ws:workspace_id", "v": "ws-alpha", "added": True},
+        {"e": entity, "a": "user_ws:status", "v": status, "added": True},
+        {"e": entity, "a": "user_ws:lifecycle_epoch", "v": str(epoch), "added": True},
+    ]
+    if deleted_at is not None:
+        rows.append({"e": entity, "a": "user_ws:deleted_at", "v": deleted_at, "added": True})
+    return rows
+
+
+def signed_user_ws_snapshot(datoms, *, head_ord):
+    envelope = build_snapshot_envelope(
+        SIGNER_SEED,
+        plane="workspace",
+        plane_id="ws-alpha",
+        floor_ord=0,
+        head_ord=head_ord,
+        datoms=datoms,
+        origin_host_id="nodeA",
+        issued_at=1000,
+    )
+    return {"envelope": envelope, "datoms": list(datoms)}
+
+
+def current_attrs(conn, entity):
+    return dict(conn.execute(
+        "SELECT a, v FROM v_current WHERE e = ?", (entity,)
+    ).fetchall())
 
 
 class SnapshotProtocolTests(unittest.TestCase):
@@ -315,6 +374,66 @@ class SnapshotProtocolTests(unittest.TestCase):
         applied = sb.apply_remote_op(op41, actor="nodeA")
         self.assertEqual(applied.refused, 0)
         self.assertGreater(head_ord(cb), 40)
+
+    def test_same_head_reinstall_is_refused(self):
+        conn = connect()
+        self.addCleanup(conn.close)
+        store = Store(conn)
+        snapshot = signed_user_ws_snapshot([], head_ord=1)
+        store.install_snapshot(snapshot, trusted_signers={SIGNER_DID})
+        before = db_fingerprint(conn)
+        with self.assertRaises(SnapshotError) as raised:
+            store.install_snapshot(snapshot, trusted_signers={SIGNER_DID})
+        self.assertIn("below or equal", str(raised.exception))
+        self.assertEqual(db_fingerprint(conn), before)
+
+    def test_user_ws_tombstone_survives_lower_epoch_active_snapshot(self):
+        conn = connect()
+        self.addCleanup(conn.close)
+        ensure_user_ws_test_attrs(conn)
+        entity = "user_ws:ws-alpha"
+        write_user_ws_state(conn, entity, {
+            "user_ws:workspace_id": "ws-alpha",
+            "user_ws:status": "deleted",
+            "user_ws:lifecycle_epoch": 1,
+            "user_ws:deleted_at": "2026-12-25T00:00:00Z",
+        })
+        snapshot = signed_user_ws_snapshot(
+            user_ws_snapshot_datoms(entity, status="active", epoch=0),
+            head_ord=5,
+        )
+
+        Store(conn).install_snapshot(snapshot, trusted_signers={SIGNER_DID})
+
+        current = current_attrs(conn, entity)
+        self.assertEqual(current["user_ws:workspace_id"], "ws-alpha")
+        self.assertEqual(current["user_ws:status"], "deleted")
+        self.assertEqual(current["user_ws:lifecycle_epoch"], "1")
+        self.assertEqual(current["user_ws:deleted_at"], "2026-12-25T00:00:00Z")
+
+    def test_user_ws_higher_epoch_active_snapshot_restores_entity(self):
+        conn = connect()
+        self.addCleanup(conn.close)
+        ensure_user_ws_test_attrs(conn)
+        entity = "user_ws:ws-alpha"
+        write_user_ws_state(conn, entity, {
+            "user_ws:workspace_id": "ws-alpha",
+            "user_ws:status": "deleted",
+            "user_ws:lifecycle_epoch": 1,
+            "user_ws:deleted_at": "2026-12-25T00:00:00Z",
+        })
+        snapshot = signed_user_ws_snapshot(
+            user_ws_snapshot_datoms(entity, status="active", epoch=2),
+            head_ord=5,
+        )
+
+        Store(conn).install_snapshot(snapshot, trusted_signers={SIGNER_DID})
+
+        current = current_attrs(conn, entity)
+        self.assertEqual(current["user_ws:workspace_id"], "ws-alpha")
+        self.assertEqual(current["user_ws:status"], "active")
+        self.assertEqual(current["user_ws:lifecycle_epoch"], "2")
+        self.assertNotIn("user_ws:deleted_at", current)
 
 
 if __name__ == "__main__":
