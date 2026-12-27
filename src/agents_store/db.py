@@ -1,6 +1,7 @@
 """SQLite connection with the shared schema and core vocabulary applied."""
 from __future__ import annotations
 
+import hashlib
 import re
 import sqlite3
 import time
@@ -75,6 +76,29 @@ def _ensure_wal(conn: sqlite3.Connection, timeout: float) -> None:
         delay = min(delay * 2, 0.05)
 
 
+_BOOTSTRAP_KEY = "bootstrap"
+
+
+def _bootstrap_stamp() -> str:
+    return hashlib.sha256("\n".join(_bootstrap_scripts()).encode()).hexdigest()
+
+
+def _is_bootstrapped(conn: sqlite3.Connection) -> bool:
+    """True when exactly this schema and seed were already applied here.
+
+    Opening a store is mostly reading, yet the bootstrap takes the write lock.
+    With many opens per second that alone starves real writers into
+    ``database is locked``, so a store that is up to date is not touched.
+    """
+    if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+        return False
+    if _table_sql(conn, "meta") is None:
+        return False
+    row = conn.execute(
+        "SELECT value FROM meta WHERE key = ?", (_BOOTSTRAP_KEY,)).fetchone()
+    return row is not None and row[0] == _bootstrap_stamp()
+
+
 def _exec_bootstrap(conn: sqlite3.Connection) -> None:
     """Apply the idempotent schema/seed scripts as one serialized transaction.
 
@@ -87,6 +111,9 @@ def _exec_bootstrap(conn: sqlite3.Connection) -> None:
     parts.extend(_bootstrap_scripts())
     if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
         parts.append(f"PRAGMA user_version = {SCHEMA_VERSION};")
+    parts.append(
+        "INSERT OR REPLACE INTO meta (key, value)"
+        f" VALUES ('{_BOOTSTRAP_KEY}', '{_bootstrap_stamp()}');")
     parts.append("COMMIT;")
     try:
         conn.executescript("\n".join(parts))
@@ -97,6 +124,8 @@ def _exec_bootstrap(conn: sqlite3.Connection) -> None:
 
 
 def _initialize_schema(conn: sqlite3.Connection) -> None:
+    if _is_bootstrapped(conn):
+        return
     if _table_sql(conn, "tx") is not None:
         # existing history: additive column ALTERs first (the v3/v4
         # backfills and every write path already read datom.ord / tx.hlc),
