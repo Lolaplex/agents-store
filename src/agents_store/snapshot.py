@@ -19,7 +19,13 @@ from agents_wire.snapshot import build_snapshot_envelope, verify_snapshot
 
 from .db import _schema_ddl
 from .hlc import Hlc, HLC_GLOB
-from .ingest import NEVER_SYNC_PREFIXES, SNAPSHOT_WRAPPER, cursor, floor_tx
+from .ingest import (
+    NEVER_SYNC_PREFIXES,
+    RETIRED_ATTR_PREFIXES,
+    SNAPSHOT_WRAPPER,
+    cursor,
+    floor_tx,
+)
 from .store import _valid_text
 
 META_FLOOR_ORD = "floor_ord"
@@ -95,7 +101,7 @@ def _live_wire_datoms(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     many: set[tuple[str, str, str]] = set()
     one: dict[tuple[str, str], str] = {}
     for e, a, v in rows:
-        if _never_sync(a):
+        if _never_sync(a) or a.startswith(RETIRED_ATTR_PREFIXES):
             continue
         spec = specs.get(a)
         if spec is None:
@@ -253,6 +259,8 @@ def _replace_syncable_state(
         ).lastrowid
 
     for row in rows:
+        if row["a"].startswith(RETIRED_ATTR_PREFIXES):
+            continue  # an older peer still exports them
         conn.execute(
             "INSERT OR IGNORE INTO entity (id, created_tx) VALUES (?, ?)",
             (row["e"], tx_id),

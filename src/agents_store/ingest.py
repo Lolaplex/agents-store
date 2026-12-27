@@ -67,6 +67,12 @@ SNAPSHOT_WRAPPER = "snapshot"
 # Matched case-insensitively.
 NEVER_SYNC_PREFIXES = ("local:", "secret:", "vault:", "host:")
 
+# Domains no release writes any more. Older peers may still send them, so
+# they are dropped silently on ingest (a refusal would withhold the ack and
+# make the peer resend forever) and never exported. The attrs stay syncable
+# so that a whole-attr scrub can still reach every peer.
+RETIRED_ATTR_PREFIXES = ("chat_msg:", "chat_session:")
+
 
 class ResyncRequired(Exception):
     """ops_since called with a cursor behind the compaction floor: the
@@ -492,8 +498,11 @@ def _ingest_datoms(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
     # poison the same-ord card-one canonicalize below
     checked: list[RemoteDatom] = []
     refused = 0
+    retired = 0
     for e, a, v, added in items:
-        if not _syncable(conn, a, known):
+        if a.startswith(RETIRED_ATTR_PREFIXES):
+            retired += 1
+        elif not _syncable(conn, a, known):
             _refuse(conn, e, a,
                     "non_syncable_attr" if a in known else "unknown_attr", v)
             refused += 1
@@ -522,7 +531,8 @@ def _ingest_datoms(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
     # pre-v6 remote ops may carry an empty hlc; fall back to the origin
     # seq so distinct remote txs still get distinct ordering keys
     ord_key = hlc or f"{seq:012d}.{actor}"
-    applied = dupes = dropped_tombstone = 0
+    applied = 0
+    dupes = dropped = retired  # datoms gated by a tombstone join these below
     to_insert: list[RemoteDatom] = []
     for e, a, v, added in checked:
         # tombstones gate BEFORE the card-one refusal: a redacted value
@@ -530,18 +540,18 @@ def _ingest_datoms(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
         scrub_hlc = scrubbed.get(e)
         if scrub_hlc is not None and ord_key <= scrub_hlc:
             dupes += 1  # tombstoned: entity was hard-deleted after this ord
-            dropped_tombstone += 1
+            dropped += 1
             continue
         acut = attr_cut.get(a)
         if acut is not None and ord_key <= acut:
             dupes += 1  # whole-attr scrub covers this ord
-            dropped_tombstone += 1
+            dropped += 1
             continue
         if a in val_attrs:
             vcut = val_cut.get((a, _v_hash(v)))
             if vcut is not None and ord_key <= vcut:
                 dupes += 1  # value-scoped scrub covers this exact value
-                dropped_tombstone += 1
+                dropped += 1
                 continue
         if a in hmac_cut:
             hit = False
@@ -567,7 +577,7 @@ def _ingest_datoms(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
                 continue
             if hit:
                 dupes += 1  # keyed value-scoped scrub covers this value
-                dropped_tombstone += 1
+                dropped += 1
                 continue
         if (e, a, v) in losers:
             _refuse(conn, e, a, "card_one_same_ord", v)
@@ -575,7 +585,7 @@ def _ingest_datoms(conn: sqlite3.Connection, actor: str, seq: int, hlc: str,
             continue
         to_insert.append((e, a, v, added))
 
-    stored_exact = (not collapsed) and (refused == 0) and (dropped_tombstone == 0)
+    stored_exact = (not collapsed) and (refused == 0) and (dropped == 0)
     if existing_tx is None and origin_signer and stored_exact and to_insert:
         # Check ux_datom_eav_ord collisions before inserting tx: if any wire
         # datom already exists under another tx at the same (e, a, v, ord),
@@ -713,7 +723,7 @@ def ops_since(
                     " JOIN attr t ON t.name = d.a"
                     " WHERE d.tx = ? AND t.syncable = 1 ORDER BY d.rowid",
                     (tx_id,)).fetchall()
-                if not a.lower().startswith(NEVER_SYNC_PREFIXES)
+                if not a.lower().startswith(NEVER_SYNC_PREFIXES + RETIRED_ATTR_PREFIXES)
             ]
             if op == "scrub":
                 attr_target = _scrub_attr_target((note or "").strip())
