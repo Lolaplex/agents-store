@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Opening an up-to-date store no longer takes the write lock. Every `connect()` used to replay the whole schema and seed inside `BEGIN IMMEDIATE`, so many short opens starved real writers into `database is locked`. The applied schema is now stamped in `meta`; a store from another version, or without the stamp, is still brought up to date as before.
+
 ### Added
 - OWN-1 uid-authoritative ownership/sync datom domains (klanker#397): canonical vocabulary grows by 42 attrs (137 → 179) across `user_device:*` paired-device directory entries, `user_ws:*` user-plane workspace catalog mirrors, `ws_member:*` uid-keyed workspace membership grants, `user_specialist:*` personal specialists, and `chat_session:*`/`chat_msg:*` uid-stamped continuum chat facts. JSON facets (`capabilities`, `excluded_workspaces`, `telemetry`) stay one-blob cardinality-one values so concurrent writers cannot interleave partial rows.
 - Unified needs-you queue + per-mission outcome budgets (klanker#396, MISSION-2): `needs_you:meta` and `mission:budget` join the canonical sync vocabulary (137 attrs). New `agents_store.needsyou_store` lane implements the unified item surface — `create_item`/`get_item`/`list_items` (open-before-snoozed FIFO)/`resolve_item` (approve/reject/reply with resolution record)/`snooze_item`/`reopen_item` — plus the budget guardrail lane: `set_budget`/`get_budget`/`record_spend` (monotonic atomic counters, guardrail writes never clobber spend), `budget_exceeded` pure projection, `enforce_mission_budget` (pauses the mission blob and idempotently mints one open `budget` escalation item per mission instead of silent looping or hard-crash), and `extend_budget` (the budget-extension resolution path that clears the pause).
