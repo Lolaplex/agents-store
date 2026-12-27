@@ -389,20 +389,17 @@ def test_own1_opsync_roundtrip_preserves_wire_values(tmp_path):
     src_conn, src_store = _own1_store(tmp_path / "source.db")
     dst_conn, dst_store = _own1_store(tmp_path / "destination.db")
     try:
-        entity = "chat_msg:own1-synced-message"
+        entity = "msg:own1-synced-message"
         values = {
-            "chat_msg:uid": "uid-alice",
-            "chat_msg:workspace_id": "ws-alpha",
-            "chat_msg:session_id": "ses-continuum-1",
-            "chat_msg:role": "assistant",
-            "chat_msg:content": "synced reply",
-            "chat_msg:ts": "2026-12-20T00:30:00Z",
-            "chat_msg:model": "model-default",
-            "chat_msg:telemetry": {"tokens_out": 7, "trace": {"span": "turn-1"}},
+            "msg:session": "ses-continuum-1",
+            "msg:role": "assistant",
+            "msg:text": "synced reply",
+            "msg:ts": "2026-12-20T00:30:00Z",
+            "msg:memory_context": {"items": 7, "trace": {"span": "turn-1"}},
         }
         _write_entity(src_store, entity, values)
         ops = ops_since(src_conn, 0)
-        assert any(d["a"] == "chat_msg:telemetry" for op in ops for d in op["datoms"])
+        assert any(d["a"] == "msg:memory_context" for op in ops for d in op["datoms"])
         for op in ops:
             result = ingest(
                 dst_conn,
