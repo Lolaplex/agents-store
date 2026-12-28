@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `chat_msg:*` and `chat_session:*` are retired: nothing reads them. Rows from older peers are dropped silently on ingest and snapshot install, and neither the op tail nor snapshots carry them. The attrs stay registered so a whole-attr scrub can still clear old rows on every peer.
 
 ### Fixed
+- The owner of a chat (`session:uid`) reaches the other devices. A device that had never written one itself refused it as an unknown attribute.
 - Opening an up-to-date store no longer takes the write lock. Every `connect()` used to replay the whole schema and seed inside `BEGIN IMMEDIATE`, so many short opens starved real writers into `database is locked`. The applied schema is now stamped in `meta`; a store from another version, or without the stamp, is still brought up to date as before.
 
 ### Added

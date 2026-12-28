@@ -85,6 +85,8 @@ MSG_ATTRS = {
     # keep their platform so peers can badge and group them; local
     # records carry channel on the session file, synced-only rows do not.
     "session:channel": ("text", "one"),
+    # owner of the chat, written by the relay with the first turn.
+    "session:uid": ("text", "one"),
     # session tombstone (agents-relay#45): written via the same ingest
     # path by relay storeproj; without this registration replicated
     # deletion datoms die as unknown_attr refusals on every peer, so a
