@@ -64,7 +64,7 @@ _GROUPS = (
 
 
 def test_group_sizes_and_all_attrs_exact_union():
-    assert len(MSG_ATTRS) == 28
+    assert len(MSG_ATTRS) == 29
     assert len(MIGRATE_ATTRS) == 20
     assert len(NOTIF_ATTRS) == 21
     assert len(NOTIF_PREF_ATTRS) == 5
@@ -88,8 +88,8 @@ def test_group_sizes_and_all_attrs_exact_union():
     assert len(CHAT_SESSION_ATTRS) == 6
     assert len(CHAT_MSG_ATTRS) == 8
     names = [name for group in _GROUPS for name in group]
-    assert len(names) == 180
-    assert len(set(names)) == 180
+    assert len(names) == 181
+    assert len(set(names)) == 181
     assert set(ALL_ATTRS) == set(names)
 
 
@@ -415,3 +415,25 @@ def test_own1_opsync_roundtrip_preserves_wire_values(tmp_path):
     finally:
         src_conn.close()
         dst_conn.close()
+
+
+def test_chat_owner_reaches_a_device_that_never_wrote_one(tmp_path):
+    here = connect(tmp_path / "here.db")
+    there = connect(tmp_path / "there.db")
+    try:
+        ensure_domains(here)
+        ensure_domains(there)
+        ingest(here, "dev", 1, "0000000000001.00000.dev",
+               [("session:s1", "session:uid", "u_1", True)])
+        ops = ops_since(here, 0)
+        assert ops
+        for op in ops:
+            result = ingest(there, "dev", op["origin_seq"], op["hlc"],
+                            [(d["e"], d["a"], d["v"], d["added"]) for d in op["datoms"]],
+                            op=op["op"], note=op["note"])
+            assert result.refused == 0
+        assert there.execute(
+            "SELECT v FROM v_current WHERE a = 'session:uid'").fetchall() == [("u_1",)]
+    finally:
+        here.close()
+        there.close()
