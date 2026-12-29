@@ -56,7 +56,3 @@ def render(conn: sqlite3.Connection, reg: Registry, e: str, target: str) -> Arti
         return WriteRefusal("pane", "no_capability_path", e=e, a=target)
     return art
 
-
-def entities_viewable(conn: sqlite3.Connection, reg: Registry, target: str) -> list[str]:
-    rows = conn.execute("SELECT id FROM entity ORDER BY id").fetchall()
-    return [r[0] for r in rows if target in targets(conn, reg, r[0])]

@@ -39,7 +39,6 @@ MISSION_PREFIX = "mission:"
 
 MISSION_STATUSES = {"active", "waiting", "blocked", "done", "archived"}
 LINK_KINDS = {"task", "artifact", "evidence", "thread", "repo", "pr", "issue"}
-MILESTONE_KINDS = {"decision", "outcome", "note", "start", "close", "correction"}
 
 SUMMARY_KEYS = ("decisions", "outcomes", "open_questions", "next_action")
 
@@ -306,16 +305,6 @@ def add_participant(store, mission_id: str, specialist_id: str, *,
     return {"updated": True, "mission_id": mission["mission_id"], "tx": res.tx}
 
 
-def remove_participant(store, mission_id: str, specialist_id: str, *,
-                       actor: str = "mission") -> dict:
-    mission = _require(store, mission_id)
-    specialist_id = str(specialist_id or "").strip()
-    if specialist_id not in mission["participants"]:
-        raise MissionError(f"participant not on mission: {specialist_id}")
-    res = _write(store, [(mission["entity"], "mission:participant", specialist_id, False)], actor=actor)
-    return {"updated": True, "mission_id": mission["mission_id"], "tx": res.tx}
-
-
 def add_milestone(store, mission_id: str, *, kind: str, text: str,
                   evidence_ref: str | None = None, ts: Any = None,
                   milestone_id: str | None = None, actor: str = "mission") -> dict:
@@ -348,15 +337,6 @@ def add_link(store, mission_id: str, *, kind: str, ref: str,
         raise MissionError(f"write_once_conflict: link {link['id']} already exists")
     res = _write(store, [(mission["entity"], "mission:link", _canon(link), True)], actor=actor)
     return {"updated": True, "mission_id": mission["mission_id"], "tx": res.tx, "link": link}
-
-
-def remove_link(store, mission_id: str, link_id: str, *, actor: str = "mission") -> dict:
-    mission = _require(store, mission_id)
-    link = next((l for l in mission["links"] if str(l.get("id")) == str(link_id)), None)
-    if link is None:
-        raise MissionError(f"link not on mission: {link_id}")
-    res = _write(store, [(mission["entity"], "mission:link", _canon(link), False)], actor=actor)
-    return {"updated": True, "mission_id": mission["mission_id"], "tx": res.tx}
 
 
 def move_link(store, link_id: str, from_mission_id: str, to_mission_id: str, *,

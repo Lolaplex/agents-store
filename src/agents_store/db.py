@@ -12,11 +12,6 @@ from pathlib import Path
 SCHEMA_VERSION = 9
 _SQLITE_BUSY_PRIMARY = 5
 
-_HISTORY_TABLES = (
-    "tx", "lineage", "certificate", "grant_", "refusal", "provenance",
-)
-
-
 def _sql(name: str) -> str:
     return resources.files("agents_store").joinpath(name).read_text(encoding="utf-8")
 

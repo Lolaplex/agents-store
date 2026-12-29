@@ -17,7 +17,6 @@ from agents_store.needsyou_store import (
     get_item,
     list_items,
     record_spend,
-    reopen_item,
     resolve_item,
     set_budget,
     snooze_item,
@@ -69,8 +68,6 @@ class NeedsYouTests(unittest.TestCase):
         snoozed = snooze_item(self.conn, item["id"])
         self.assertEqual(snoozed["status"], "snoozed")
         self.assertEqual([i["id"] for i in list_items(self.conn, status="snoozed")], [item["id"]])
-        reopened = reopen_item(self.conn, item["id"])
-        self.assertEqual(reopened["status"], "open")
 
     def test_type_validation_and_missing_item(self):
         with self.assertRaises(NeedsYouError):

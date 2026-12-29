@@ -43,19 +43,6 @@ from .mission_store import (
 
 NEEDS_YOU_PREFIX = "needs_you:"
 ITEM_TYPES = {"approval", "secret", "decision", "review", "blocker", "budget"}
-ITEM_STATUSES = {"open", "snoozed", "resolved"}
-ACTIONS = {"approve", "reject", "snooze", "reply"}
-
-BUDGET_KEYS = (
-    "token_budget",
-    "time_budget_s",
-    "max_parallel_children",
-    "stop_condition",
-    "spent_tokens",
-    "elapsed_s",
-    "paused",
-    "paused_reason",
-)
 
 
 class NeedsYouError(MissionError):
@@ -199,15 +186,6 @@ def resolve_item(
 def snooze_item(store, item_id: str, *, actor: str = "needs-you") -> dict:
     def apply(blob: dict) -> dict:
         blob["status"] = "snoozed"
-        return blob
-
-    return _update_blob(store, item_id, apply, actor=actor)
-
-
-def reopen_item(store, item_id: str, *, actor: str = "needs-you") -> dict:
-    def apply(blob: dict) -> dict:
-        if blob.get("status") != "resolved":
-            blob["status"] = "open"
         return blob
 
     return _update_blob(store, item_id, apply, actor=actor)
