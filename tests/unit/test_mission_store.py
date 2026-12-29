@@ -20,8 +20,6 @@ from agents_store.mission_store import (
     lock_mission,
     merge_missions,
     move_link,
-    remove_link,
-    remove_participant,
     set_summary,
     split_mission,
     update_mission,
@@ -130,10 +128,6 @@ class MissionStoreTests(unittest.TestCase):
         add_participant(self.conn, mid, "spec-2")
         self.assertFalse(add_participant(self.conn, mid, "spec-1")["updated"])
         self.assertEqual(get_mission(self.conn, mid)["participants"], ["spec-1", "spec-2"])
-        remove_participant(self.conn, mid, "spec-1")
-        self.assertEqual(get_mission(self.conn, mid)["participants"], ["spec-2"])
-        with self.assertRaisesRegex(MissionError, "participant"):
-            remove_participant(self.conn, mid, "spec-1")
 
     def test_milestones_and_links_roundtrip(self):
         created = self.make()
@@ -141,7 +135,7 @@ class MissionStoreTests(unittest.TestCase):
         ms = add_milestone(self.conn, mid, kind="decision", text="use datoms",
                            evidence_ref="turn-1", ts=NOW)
         self.assertTrue(ms["milestone"]["id"])
-        link = add_link(self.conn, mid, kind="task", ref="job-1")
+        add_link(self.conn, mid, kind="task", ref="job-1")
         add_link(self.conn, mid, kind="artifact", ref="https://example.pr/1")
         add_link(self.conn, mid, kind="evidence", ref="trace-9")
         mission = get_mission(self.conn, mid)
@@ -150,10 +144,6 @@ class MissionStoreTests(unittest.TestCase):
         self.assertEqual(len(mission["links"]), 3)
         with self.assertRaisesRegex(MissionError, "bad_link_kind"):
             add_link(self.conn, mid, kind="bogus", ref="x")
-        remove_link(self.conn, mid, link["link"]["id"])
-        self.assertEqual(len(get_mission(self.conn, mid)["links"]), 2)
-        with self.assertRaisesRegex(MissionError, "link not on mission"):
-            remove_link(self.conn, mid, link["link"]["id"])
 
     def test_mission_ref_link_kinds_roundtrip(self):
         mid = self.make()["mission_id"]

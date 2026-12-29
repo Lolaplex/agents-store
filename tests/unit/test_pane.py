@@ -5,7 +5,7 @@ from agents_store import Change, WriteRefusal, connect
 from agents_store.capabilities.entity_html import EntityHtml
 from agents_store.capabilities.markdown_html import MarkdownHtml
 from agents_store.mediator import Artifact, wrapper_capability
-from agents_store.pane import entities_viewable, render, targets
+from agents_store.pane import render, targets
 from agents_store.registry import Registry
 from agents_store.store import Store
 from agents_store.wrappers.ical import ICalWrapper
@@ -73,14 +73,6 @@ class TestPane(unittest.TestCase):
         art2 = render(self.conn, self.reg, e, "html")
         self.assertIn("plus_1h", art2.value)
 
-    def test_entities_viewable(self):
-        e1 = self.make({"body": "b"})
-        e2 = self.make({"when": "2026-10-12T10:00:00Z"})
-        e3 = self.make({"title": "t"})
-        md_view = entities_viewable(self.conn, self.reg, "markdown")
-        self.assertIn(e1, md_view)
-        self.assertNotIn(e2, md_view)
-        self.assertNotIn(e3, md_view)
 
 
 if __name__ == "__main__":

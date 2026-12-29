@@ -31,12 +31,8 @@ from agents_wire.hlc import (  # noqa: F401
     parse_hlc_lenient,
 )
 
-# Historic private names kept for existing importers. ``_parse`` is exactly
+# Historic private name kept for existing importers. ``_parse`` is exactly
 # the spec's lenient parse: (ms, counter) for hlc-formatted keys, None for
 # legacy/garbage keys.
-_MAX_COUNTER = MAX_COUNTER
 _parse = parse_hlc_lenient
 
-
-def _fmt(ms: int, counter: int, node: str) -> str:
-    return f"{ms:013d}.{counter:05d}.{node}"
