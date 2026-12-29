@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Added `.md-rev.json` last-render tracking and 3-way conflict detection (`detect_folder_conflict`) to `adapters/folder.py` so store edits are never silently reverted and divergent edits surface `edit_conflict`.
+
 ### Removed
 - `chat_msg:*` and `chat_session:*` are retired: nothing reads them. Rows from older peers are dropped silently on ingest and snapshot install, and neither the op tail nor snapshots carry them. The attrs stay registered so a whole-attr scrub can still clear old rows on every peer.
 

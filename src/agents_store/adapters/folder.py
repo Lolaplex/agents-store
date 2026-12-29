@@ -12,9 +12,26 @@ Rules:
   is written out at <slug>.md;
 - a `md:path` whose file vanished is retracted; the entity is NOT
   deleted (append-only substrate) and the file is not resurrected.
+
+Revision tracking (`md:rev` equivalent of the jsonfile adapter's
+`jcal:rev`): the store-side `md` attr vocabulary is owned by the markdown
+wrapper, so the base revision of the last render is kept in a sidecar
+file `<root>/.md-rev.json` mapping relative path -> sha256 of the file
+content as the adapter last wrote or ingested it. On each sync the
+three hashes (base, current store render, current file content) are
+compared by `detect_folder_conflict`:
+
+- "clean": file and store agree — nothing to do;
+- "file_only": only the file diverged from base — ingest (file wins);
+- "store_only": only the store diverged — the stale file must NOT
+  revert the store edit; the file is re-rendered from the store;
+- "conflict": both diverged — loud `edit_conflict` refusal, neither
+  side overwritten.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,6 +49,54 @@ class SyncReport:
     files_written: int = 0
     tx_count: int = 0
     refusals: list[WriteRefusal] = field(default_factory=list)
+
+
+SIDECAR = ".md-rev.json"
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def detect_folder_conflict(base_rev: str | None, current_store_rev: str,
+                           current_file_rev: str) -> str:
+    """3-way state of one file: 'clean' | 'file_only' | 'store_only' | 'conflict'.
+
+    base_rev is the revision the adapter last rendered/ingested (None when
+    the file is unknown to the sidecar — legacy file-wins ingest)."""
+    if current_file_rev == current_store_rev:
+        return "clean"
+    if base_rev is None:
+        return "file_only"
+    file_moved = current_file_rev != base_rev
+    store_moved = current_store_rev != base_rev
+    if file_moved and store_moved:
+        return "conflict"
+    if store_moved:
+        return "store_only"
+    return "file_only"
+
+
+def _load_revs(root: Path) -> dict[str, str]:
+    f = root / SIDECAR
+    if not f.exists():
+        return {}
+    try:
+        data = json.loads(f.read_text(encoding="utf-8"))
+    except ValueError:
+        return {}
+    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+
+def _save_revs(root: Path, revs: dict[str, str]) -> None:
+    f = root / SIDECAR
+    if not revs:
+        if f.exists():
+            f.unlink()
+        return
+    out = json.dumps(revs, indent=2, sort_keys=True) + "\n"
+    if not f.exists() or f.read_text(encoding="utf-8") != out:
+        f.write_text(out, encoding="utf-8")
 
 
 def _slug(title: Any, e: str) -> str:
@@ -72,6 +137,7 @@ def sync(store: Store, root: str | Path, w: MarkdownWrapper | None = None) -> Sy
     root = Path(root)
     rep = SyncReport()
     seen_by_entity: dict[str, set[str]] = {}
+    revs = _load_revs(root)
 
     for f in sorted(root.glob("*.md")):
         rep.scanned += 1
@@ -93,6 +159,32 @@ def sync(store: Store, root: str | Path, w: MarkdownWrapper | None = None) -> Sy
             continue
 
         view = store.view(fid) if fid else {}
+
+        # 3-way revision check: a quiescent file must not revert store-side
+        # edits; divergent edits on both sides surface as a loud refusal
+        # instead of a silent file-wins overwrite.
+        base = revs.get(rel)
+        if fid is not None and base is not None:
+            store_render = w.get(fid, view)
+            state = detect_folder_conflict(base, _sha(store_render), _sha(text))
+            seen_by_entity.setdefault(fid, set()).add(rel)
+            if state == "conflict":
+                rep.refusals.append(_refuse(
+                    store, "md", "edit_conflict", e=fid,
+                    payload=f"{rel}: file and store both diverged from last render"))
+                continue
+            if state in ("clean", "store_only"):
+                if rel not in _paths_of(store, fid):
+                    r = store.transact([Change(e=fid, a="md:path", v=rel)],
+                                       wrapper="md", note=f"folder sync {rel}")
+                    rep.tx_count += 1
+                    rep.refusals.extend(r.refusals)
+                if store_render != text:
+                    f.write_text(store_render, encoding="utf-8")
+                    rep.files_written += 1
+                revs[rel] = _sha(store_render)
+                continue
+
         res = w.put(text, fid, view)
         if res.refusals:
             for r in res.refusals:
@@ -117,6 +209,7 @@ def sync(store: Store, root: str | Path, w: MarkdownWrapper | None = None) -> Sy
             if rendered != text:
                 f.write_text(rendered, encoding="utf-8")
                 rep.files_written += 1
+            revs[rel] = _sha(rendered)
 
     # retract md:path datoms whose file vanished under this root
     all_entities = {
@@ -152,11 +245,18 @@ def sync(store: Store, root: str | Path, w: MarkdownWrapper | None = None) -> Sy
         if (root / name).exists():
             name = f"{_slug(view.get('title'), e)[:-3]}-{e[:8]}.md"
         f = root / name
-        f.write_text(w.get(e, view), encoding="utf-8")
+        content = w.get(e, view)
+        f.write_text(content, encoding="utf-8")
         rep.files_written += 1
+        revs[name] = _sha(content)
         r = store.transact([Change(e=e, a="md:path", v=name)], wrapper="md",
                            note="folder sync: write-back")
         rep.tx_count += 1
         rep.refusals.extend(r.refusals)
+
+    # drop sidecar entries whose file vanished; persist the revision map
+    for rel in [rel for rel in revs if not (root / rel).exists()]:
+        del revs[rel]
+    _save_revs(root, revs)
 
     return rep
